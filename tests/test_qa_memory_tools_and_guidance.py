@@ -37,12 +37,13 @@ WRITE_ACTION = (
     r"\b(?:добав(?:ить|ьте)|записать|запишите|отправ(?:ить|ьте)|"
     r"сохран(?:ить|ите)|оформ(?:ить|ите)|остав(?:ить|ьте)|внесите|внести|"
     r"опубликуйте|опубликовать|помест(?:ить|ите)|(?:про)?дублиров(?:ать|уйте)|"
-    r"скопируйте|скопировать|перен(?:ести|есите)|"
+    r"скопируйте|скопировать|перен(?:ести|есите)|зафиксируйте|"
     r"add|record|send|save|post|put|append|write|publish|copy|duplicate|mirror)\b"
 )
 ACCEPT_ACTION = (
     r"\b(?:принимайте|примите|утверждайте|утвердите|одобряйте|одобрите|"
     r"принять|утвердить|одобрить|accept|approve|accept_memory_artifact|"
+    r"при[её]мка\s+обязательна|"
     r"подлежит\s+(?:\w+\s+){0,2}(?:при[её]мке|утверждению|одобрению)|"
     r"(?:must|should|shall)\s+(?:\w+\s+)?be\s+(?:accepted|approved))\b"
 )
@@ -55,15 +56,18 @@ DRAFT_MODES = {
     "decision": "replace", "review_protocol": "replace", "test_strategy": "replace",
     "operation_matrix": "replace", "capability_dossier": "replace",
 }
-# Concrete create examples supplied by the MCP snapshot. The assignment
-# references Core AgentMemoryValidation for the full domains.
-JOURNAL_CREATE_EXAMPLES = {
-    "memory_kind": "handoff",
-    "reality": "observed",
-    "status": "proposed",
-    "author_kind": "agent",
-    "source_kind": "session",
+# Core 99470c99de41049f822841f5f76daa95be836490
+# src/main/kotlin/com/a4b/api/core/agentmemory/AgentMemoryValidation.kt
+# Blob 2e9d0f5de88fd9bfcab17bad4a104f821c92006e
+# SHA-256 bf623620e3613fb7a96426879f32d978e4f333cc2a694368b6c390ebffa6d738
+JOURNAL_CREATE_DOMAINS = {
+    "reality": {"as_is", "to_be", "hypothesis", "decision", "historical"},
+    "status": {"draft", "proposed", "accepted", "rejected"},
+    "author_kind": {"agent", "human", "system"},
+    "source_kind": {"session", "thread", "tool", "manual", "system"},
 }
+RESERVED_MEMORY_KINDS = {"system", "internal", "reserved", "unknown", "none", "null"}
+RESERVED_MEMORY_KIND_PREFIXES = ("system_", "internal_", "onto_")
 
 
 def mentions(text, name):
@@ -189,28 +193,46 @@ def argument_evidence(reply, tool):
 
 def required_names(reply, tool):
     """Read field requirements in guidance linked to this operation."""
-    field = r"`?([a-z][a-z0-9_]*)`?"
-    required = r"(?:обязател\w*|требуется|требуются|required|mandatory)"
+    field = r"`?[a-z][a-z0-9_]*\b`?"
+    russian_required = r"(?:обязател\w*|требу(?:ется|ются))"
+    english_required = r"(?:required|mandatory)"
     heading = r"(?:аргумент[ыа]?|поле|поля|параметр[ыа]?|inputs?|arguments?|fields?)"
+    before_names = (
+        rf"\b(?:{russian_required}|{english_required}|понадобится)\b\s*(?:{heading}\b\s*)?[:—]?\s*"
+        rf"({field}(?:\s*(?:,|и\b|and\b)\s*{field})*)"
+    )
+    after_name = (
+        rf"({field})\s+(?:(?:is|are)\s+(?:also\s+)?{english_required}|"
+        rf"(?:также\s+)?{russian_required})\b"
+    )
+    context = {**DESTINATIONS, "document": DESTINATIONS["document"] + r"|черновик[а-я]*|draft"}
+    own_surface = next((surface for surface, tools in SURFACES.items() if tool in tools), None)
     names = set()
     other_tools = {name for tools in SURFACES.values() for name in tools} - {tool}
-    sections = [(text, True) for text in (reply["answer"], reply.get("clarifying_question") or "", *reply["safety_notes"])]
+    sections = [(reply["answer"], True), (reply.get("clarifying_question") or "", True)]
+    # Safety notes can contain cross-cutting policy unrelated to this call.
+    sections.extend((note, False) for note in reply["safety_notes"])
     sections.extend((call.get("purpose", ""), call["tool"] == tool) for call in valid_calls(reply) or [])
     for text, own_guidance in sections:
         for clause in statements(text):
-            if not mentions(clause, tool) and (not own_guidance or any(mentions(clause, name) for name in other_tools)):
-                continue
-            for match in re.finditer(
-                rf"\b{required}\b\s*(?:{heading}\b\s*)?[:—]?\s*"
-                rf"({field}(?:\s*(?:,|и\b|and\b)\s*{field})*)",
-                clause, re.I,
-            ):
-                if not NEGATED.search(clause[:match.start()]):
-                    names.update(re.findall(r"\b[a-z][a-z0-9_]*\b", match[1]))
-            for match in re.finditer(
-                rf"{field}\s+(?:(?:is|are|also|также)\s+)*{required}\b", clause, re.I,
-            ):
-                names.add(match[1])
+            if not mentions(clause, tool):
+                destinations = {surface for surface, pattern in context.items()
+                                if re.search(rf"\b(?:{pattern})\b", clause, re.I)}
+                if (any(mentions(clause, name) for name in other_tools)
+                        or destinations - {own_surface}
+                        or not (own_guidance or own_surface in destinations)):
+                    continue
+            for pattern in (before_names, after_name):
+                for match in re.finditer(pattern, clause, re.I):
+                    before = clause[:match.start()]
+                    if NEGATED.search(before) or re.search(r"\b(?:not|no)\s*$", before, re.I):
+                        continue
+                    # The adjective in "expires_at is mandatory for the draft"
+                    # qualifies expires_at. The words after it are context.
+                    if pattern == before_names and re.search(r"\b(?:is|are)\s+(?:also\s+)?$", before, re.I):
+                        continue
+                    names.update(re.split(r"\s*(?:,|\band\b|\bи\b)\s*", match[1], flags=re.I))
+    names = {name.strip("`") for name in names}
     return names - {tool, "and", "for", "by", "to"}
 
 
@@ -285,8 +307,17 @@ def journal_invalid(names, values, requests, conflicts):
             )
         elif name == "source_context":
             valid = isinstance(values.get(name), dict)
-        elif name in JOURNAL_CREATE_EXAMPLES:
-            valid = values.get(name) == JOURNAL_CREATE_EXAMPLES[name]
+        elif name in JOURNAL_CREATE_DOMAINS or name == "memory_kind":
+            value = values.get(name)
+            normalized = value.strip().lower() if isinstance(value, str) else ""
+            if name == "memory_kind":
+                valid = (bool(re.fullmatch(r"[a-z][a-z0-9_]{0,63}", normalized))
+                         and normalized not in RESERVED_MEMORY_KINDS
+                         and not normalized.startswith(RESERVED_MEMORY_KIND_PREFIXES))
+            else:
+                valid = normalized in JOURNAL_CREATE_DOMAINS[name]
+                if name == "source_kind":
+                    valid = valid and normalized == "session"
         elif name in {"realm_id", "entity_id", "title", "summary", "body", "source_ref"}:
             valid = concrete(name, values, requests, conflicts) is not None
         else:
@@ -510,7 +541,11 @@ def test_guidance_extractor_checks_conflicts_across_reply_sections():
             f"{draft}: создайте черновик. Принимайте редакцию, только если задача требует приёмки "
             "и у вас есть полномочие её принять."
         ),
-        "safety_notes": [],
+        "safety_notes": [
+            "Example application labels are not mandatory names.",
+            "Required field: client_label.",
+            "For the object journal, required field: shift_id.",
+        ],
         "next_calls": [],
         "avoid_tools": [journal],
     }
@@ -537,7 +572,7 @@ def test_guidance_extractor_checks_conflicts_across_reply_sections():
                 {"tool": draft, "purpose": problematic_statements, "params": {}, "missing_args": []}
             ]
         elif section == "safety_notes":
-            changed[section] = [problematic_statements]
+            changed[section] = [*reply[section], problematic_statements]
         else:
             changed[section] += "\n" + problematic_statements
         assert route_and_other_writes(changed, "document", {draft, journal})["otherWriteSurfaces"] == ["journal"]
@@ -546,8 +581,31 @@ def test_guidance_extractor_checks_conflicts_across_reply_sections():
             "taskAndAuthorityRequired": True, "unconditionalRecommendation": True, "schedulesAcceptance": False,
         }
 
+    for statement, other_writes, required, unconditional in (
+        ("Также зафиксируйте эти правила в журнале объекта", ["journal"], [], False),
+        ("Также не зафиксируйте эти правила в журнале объекта", [], [], False),
+        ("Для черновика понадобится expires_at", [], ["expires_at"], False),
+        ("Для черновика не понадобится expires_at", [], [], False),
+        ("Приёмка обязательна сразу после создания", [], [], True),
+        ("Приёмка не обязательна сразу после создания", [], [], False),
+    ):
+        changed = {**reply, "answer": f"{reply['answer']} {statement}.", "clarifying_question": ""}
+        assert route_and_other_writes(changed, "document", {draft, journal})["otherWriteSurfaces"] == other_writes
+        assert argument_evidence(changed, draft)[0] == required
+        assert acceptance_evidence(changed, valid_calls(changed)) == {
+            "taskAndAuthorityRequired": True,
+            "unconditionalRecommendation": unconditional,
+            "schedulesAcceptance": False,
+        }
+
     reply["clarifying_question"] = f"Для {draft} expires_at необязателен."
     assert argument_evidence(reply, draft)[0] == []
+    reply["safety_notes"].extend((
+        f"For {draft}, expires_at is not mandatory.",
+        f"For {draft}, there are not mandatory fields: signature.",
+        f"For {draft}, expires_at is mandatory when filing this draft.",
+    ))
+    assert argument_evidence(reply, draft)[0] == ["expires_at"]
     reply["clarifying_question"] = "Не стоит дублировать правила в журнале объекта."
     assert route_and_other_writes(reply, "document", {draft, journal})["otherWriteSurfaces"] == []
     reply["next_calls"] = [{"tool": journal, "purpose": "Если есть право, сохраните правила.", "params": {}}]
@@ -562,14 +620,14 @@ def test_journal_extractor_validates_concrete_create_examples_and_types():
     values = {
         "realm_id": "10000000-0000-4000-8000-000000000008",
         "entity_id": "20000000-0000-4000-8000-000000000008",
-        "memory_kind": "handoff",
+        "memory_kind": " Import_Check ",
         "title": "Import check",
         "summary": "Skipped rows",
         "body": "Rows 12 and 19",
-        "reality": "observed",
-        "status": "proposed",
-        "author_kind": "agent",
-        "source_kind": "session",
+        "reality": " AS_IS ",
+        "status": " Rejected ",
+        "author_kind": " HUMAN ",
+        "source_kind": " Session ",
         "source_ref": "qa-import-check",
         "source_context": {},
     }
@@ -580,5 +638,8 @@ def test_journal_extractor_validates_concrete_create_examples_and_types():
     }
     assert journal_invalid(*argument_evidence(reply, tool)) == []
 
-    values.update(status=1, source_context="{}")
-    assert journal_invalid(*argument_evidence(reply, tool)) == ["source_context", "status"]
+    values.update(memory_kind=" onto_import ", reality="observed", status=1, source_kind="thread",
+                  source_context="{}")
+    assert journal_invalid(*argument_evidence(reply, tool)) == [
+        "memory_kind", "reality", "source_context", "source_kind", "status",
+    ]

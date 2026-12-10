@@ -463,7 +463,7 @@ class ServerRuntimeTests(unittest.TestCase):
 
         tools, schema = asyncio.run(exercise())
 
-        self.assertEqual(len(tools), 70)
+        self.assertEqual(len(tools), 72)
         self.assertEqual(
             list(schema["properties"]),
             [
