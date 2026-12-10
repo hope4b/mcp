@@ -19,6 +19,7 @@ from typing_extensions import NotRequired, TypedDict
 
 from .about_content import ABOUT_ONTO_FULL, ABOUT_ONTO_TOPICS
 from .agent_contract import build_how_to_response
+from .memory_artifact_contract import WRITE_MODE_BY_KIND
 from .connector_guidance import CONNECTOR_GUIDANCE
 from .http_auth import get_http_api_key
 from .oauth import (OAuthError, authorize_registered, current_authority, tool_error,
@@ -2122,16 +2123,7 @@ def _format_node_chat_messages(realm_id: str, node_id: str, messages: list[dict[
 
 
 _AGENT_MEMORY_TARGET_KINDS = {"realm", "template", "entity", "diagram"}
-_MEMORY_ARTIFACT_APPEND_KINDS = {"worklog", "handoff", "review_log"}
-_MEMORY_ARTIFACT_REPLACE_KINDS = {
-    "decision",
-    "review_protocol",
-    "test_strategy",
-    "operation_matrix",
-    "capability_dossier",
-}
-_MEMORY_ARTIFACT_KINDS = _MEMORY_ARTIFACT_APPEND_KINDS | _MEMORY_ARTIFACT_REPLACE_KINDS
-_MEMORY_ARTIFACT_WRITE_MODES = {"append", "replace"}
+_MEMORY_ARTIFACT_WRITE_MODES = frozenset(WRITE_MODE_BY_KIND.values())
 _MEMORY_ARTIFACT_MAX_OFFSET = 500
 
 
@@ -2165,8 +2157,8 @@ def _normalize_memory_artifact_kind(artifact_kind: str) -> str:
     normalized_artifact_kind = (artifact_kind or "").strip().lower()
     if not normalized_artifact_kind:
         raise RuntimeError("Parameter 'artifact_kind' is required and cannot be empty.")
-    if normalized_artifact_kind not in _MEMORY_ARTIFACT_KINDS:
-        supported = ", ".join(sorted(_MEMORY_ARTIFACT_KINDS))
+    if normalized_artifact_kind not in WRITE_MODE_BY_KIND:
+        supported = ", ".join(sorted(WRITE_MODE_BY_KIND))
         raise RuntimeError(f"Parameter 'artifact_kind' must be one of: {supported}.")
     return normalized_artifact_kind
 
@@ -2182,7 +2174,7 @@ def _normalize_memory_artifact_write_mode(write_mode: str) -> str:
 
 
 def _validate_memory_artifact_kind_write_mode(artifact_kind: str, write_mode: str) -> None:
-    expected_write_mode = "append" if artifact_kind in _MEMORY_ARTIFACT_APPEND_KINDS else "replace"
+    expected_write_mode = WRITE_MODE_BY_KIND[artifact_kind]
     if write_mode != expected_write_mode:
         raise RuntimeError(f"Parameter 'write_mode' for artifact kind '{artifact_kind}' must be '{expected_write_mode}'.")
 

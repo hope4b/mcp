@@ -7,6 +7,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from .memory_artifact_contract import WRITE_MODE_BY_KIND
+
 
 CONTRACT_PATH = Path(__file__).with_name("agent_contract.json")
 
@@ -1773,6 +1775,9 @@ def _object_memory_guidance(
         )
         params["body"] = params["body"] or _guidance_match(question, r"(?:текст|text)\s*:\s*([^\n]+?)"
             r"(?=\.\s*(?:Опиши|Describe)\b|[;\n]|$)")
+        metadata_needed = _draft_metadata_needed(params["artifact_kind"], params["write_mode"])
+        for key in metadata_needed:
+            params.pop(key)
         targets = _guidance_document_targets(question, entity_id)
         if targets is not None:
             params["targets"] = targets
@@ -1797,14 +1802,7 @@ def _object_memory_guidance(
     supplied = {key: value for key, value in params.items() if value or key == "source_context"}
     missing = {key: description for key, description in fields.items() if key not in supplied}
     if document:
-        if "write_mode" in missing and supplied.get("artifact_kind") in {
-            "worklog", "handoff", "review_log", "decision", "review_protocol", "test_strategy",
-            "operation_matrix", "capability_dossier",
-        }:
-            mode_for_kind = "append" if supplied["artifact_kind"] in {"worklog", "handoff", "review_log"} else "replace"
-            missing["write_mode"] = f"режим {mode_for_kind}, совместимый с artifact_kind"
-        if "artifact_kind" in missing and supplied.get("write_mode") in {"append", "replace"}:
-            missing["artifact_kind"] = f"поддерживаемый вид документа для режима {supplied['write_mode']}"
+        missing.update(metadata_needed)
     if (chat or journal) and not missing and "write" in contract["safety_modes"][mode]["allows"]:
         calls = [_next_call(1, tool, permission, params=supplied)]
 
@@ -1831,6 +1829,22 @@ def _object_memory_guidance(
             f"{key} — {description}" for key, description in missing.items()
         ) + "."
     return response
+
+
+def _draft_metadata_needed(artifact_kind: str, write_mode: str) -> dict[str, str]:
+    expected_mode = WRITE_MODE_BY_KIND.get(artifact_kind.strip().lower())
+    normalized_mode = write_mode.strip().lower()
+    missing = {}
+    if expected_mode is None:
+        missing["artifact_kind"] = (
+            f"поддерживаемый вид документа для режима {normalized_mode}"
+            if normalized_mode in WRITE_MODE_BY_KIND.values() else _DRAFT_FIELDS["artifact_kind"]
+        )
+    if expected_mode is not None and normalized_mode != expected_mode:
+        missing["write_mode"] = f"режим {expected_mode}, совместимый с artifact_kind"
+    elif normalized_mode not in WRITE_MODE_BY_KIND.values():
+        missing["write_mode"] = _DRAFT_FIELDS["write_mode"]
+    return missing
 
 
 def _guidance_document_targets(question: str, entity_id: str) -> list[dict[str, Any]] | None:
@@ -2080,6 +2094,14 @@ def _memory_clarifying_question(question: str, effective_safety_mode: str) -> st
         return None
     if effective_safety_mode == "read_only":
         return "Should this MemoryArtifact write/lifecycle flow run with owner-approved write_intent or lifecycle_intent?"
+    if _memory_create_requested(question):
+        artifact_kind = _named_input_value(question, "artifact_kind")
+        write_mode = _named_input_value(question, "write_mode")
+        if artifact_kind and write_mode and _draft_metadata_needed(artifact_kind, write_mode):
+            return (
+                "Provide a compatible artifact_kind and write_mode. "
+                "The worklog, handoff and review_log kinds use append. Other supported kinds use replace."
+            )
     missing_inputs = _missing_memory_create_inputs(question)
     if _memory_create_requested(question) and missing_inputs:
         return "Provide these MemoryArtifact create inputs before routing create_memory_artifact_draft: " + ", ".join(missing_inputs) + "."
@@ -2106,7 +2128,9 @@ def _memory_lifecycle_allowed(contract: dict[str, Any], effective_safety_mode: s
 
 
 def _memory_create_inputs_ready(question: str) -> bool:
-    return not _missing_memory_create_inputs(question)
+    return not _missing_memory_create_inputs(question) and not _draft_metadata_needed(
+        _named_input_value(question, "artifact_kind"), _named_input_value(question, "write_mode"),
+    )
 
 
 def _missing_memory_create_inputs(question: str) -> list[str]:

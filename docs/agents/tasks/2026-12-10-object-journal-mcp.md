@@ -57,3 +57,46 @@ their assigned gates.
   runs the registered checks and evaluates the selected observations.
 
 Commit description (EN): Preserve draft targets and detect conflicting memory guidance
+
+## Second review repair
+
+### Task and context
+
+- Addressed MCP-02, MCP-03 and MCP-04 from review
+  `648bb66d-58f9-414e-9b34-79e4d66d3547` against attempt parent
+  `fa74096850b91da551711381ffc01cad52c1bc4e`.
+- Read the pinned native receiver, repository instructions, project context,
+  architecture map, test strategy and component assignment.
+
+### Changes
+
+- Updated the guide marker and inventory assertions to 72 tools. Kept the
+  catalogue, registration, governance, clone and provenance assertions.
+- Shared the public kind/mode rules between draft validation and guidance.
+  Guidance asks for compatible metadata when a draft request contains an
+  unsupported kind or an incompatible mode.
+- Extended observation extraction for competing writes, required fields and
+  unconditional acceptance across reply sections. The four approved requests
+  and original reply evidence remain in the selected test. The extractor now
+  recognizes the concrete journal create examples available in the pinned MCP
+  snapshot. The complete Core create domains are still needed.
+
+### Validation
+
+- Direct checks passed for the catalogue marker, three planner regressions,
+  two extractor regressions and the four guidance replies. These checks used
+  the guidance builder directly.
+- Compilation and Git whitespace checks passed.
+- The two registered pytest sources stopped during collection in
+  `tests/conftest.py` because the local interpreter cannot import FastMCP.
+  An offline installation could not resolve the pinned FastMCP version.
+
+### Handoff
+
+- The component contract owner needs to supply the exact pinned Core
+  `AgentMemoryValidation` create domains, including `createStatuses`, in the
+  MCP assignment to finish the journal observation repair.
+- The independent implementation reviewer owns the next review. The controller
+  runs both registered technical test sources and the assigned functional QA.
+
+Commit description (EN): Align the tool catalogue and validate draft guidance

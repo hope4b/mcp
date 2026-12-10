@@ -2,7 +2,7 @@
 
 <!-- generated-from: onto_mcp/agent_contract.json -->
 <!-- contract-version: 2026-10-29.relation-batch -->
-<!-- contract-tool-count: 70 -->
+<!-- contract-tool-count: 72 -->
 
 This guide is the human-readable rendering of the canonical MCP Agent Contract in `onto_mcp/agent_contract.json`.
 The runtime-visible operational entrypoint is `how_to_use_onto_mcp(question="", safety_mode="read_only")`.

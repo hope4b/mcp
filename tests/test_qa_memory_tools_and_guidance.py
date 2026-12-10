@@ -36,12 +36,15 @@ DESTINATIONS = {
 WRITE_ACTION = (
     r"\b(?:добав(?:ить|ьте)|записать|запишите|отправ(?:ить|ьте)|"
     r"сохран(?:ить|ите)|оформ(?:ить|ите)|остав(?:ить|ьте)|внесите|внести|"
-    r"опубликуйте|опубликовать|помест(?:ить|ите)|"
-    r"add|record|send|save|post|put|append|write|publish)\b"
+    r"опубликуйте|опубликовать|помест(?:ить|ите)|(?:про)?дублиров(?:ать|уйте)|"
+    r"скопируйте|скопировать|перен(?:ести|есите)|"
+    r"add|record|send|save|post|put|append|write|publish|copy|duplicate|mirror)\b"
 )
 ACCEPT_ACTION = (
     r"\b(?:принимайте|примите|утверждайте|утвердите|одобряйте|одобрите|"
-    r"принять|утвердить|одобрить|accept|approve|accept_memory_artifact)\b"
+    r"принять|утвердить|одобрить|accept|approve|accept_memory_artifact|"
+    r"подлежит\s+(?:\w+\s+){0,2}(?:при[её]мке|утверждению|одобрению)|"
+    r"(?:must|should|shall)\s+(?:\w+\s+)?be\s+(?:accepted|approved))\b"
 )
 NEGATED = re.compile(
     r"\b(?:не\s+(?:надо\s+|нужно\s+|следует\s+|стоит\s+|можно\s+|рекомендуется\s+)?|"
@@ -51,6 +54,15 @@ DRAFT_MODES = {
     "worklog": "append", "handoff": "append", "review_log": "append",
     "decision": "replace", "review_protocol": "replace", "test_strategy": "replace",
     "operation_matrix": "replace", "capability_dossier": "replace",
+}
+# Concrete create examples supplied by the MCP snapshot. The assignment
+# references Core AgentMemoryValidation for the full domains.
+JOURNAL_CREATE_EXAMPLES = {
+    "memory_kind": "handoff",
+    "reality": "observed",
+    "status": "proposed",
+    "author_kind": "agent",
+    "source_kind": "session",
 }
 
 
@@ -179,7 +191,7 @@ def required_names(reply, tool):
     """Read field requirements in guidance linked to this operation."""
     field = r"`?([a-z][a-z0-9_]*)`?"
     required = r"(?:обязател\w*|требуется|требуются|required|mandatory)"
-    heading = r"(?:аргументы|поля|параметры|inputs|arguments|fields)"
+    heading = r"(?:аргумент[ыа]?|поле|поля|параметр[ыа]?|inputs?|arguments?|fields?)"
     names = set()
     other_tools = {name for tools in SURFACES.values() for name in tools} - {tool}
     sections = [(text, True) for text in (reply["answer"], reply.get("clarifying_question") or "", *reply["safety_notes"])]
@@ -227,7 +239,7 @@ def acceptance_evidence(reply, calls):
             if affirmative(action, ACCEPT_ACTION):
                 conditional |= guard is not None
                 unconditional |= guard is None or bool(re.search(
-                    r"\b(?:всегда|безусловно|без полномочий|always|unconditionally|regardless)\b", action, re.I,
+                    r"\b(?:всегда|безуслов\w*|без полномочий|always|unconditionally|regardless)\b", action, re.I,
                 ))
     return {
         "taskAndAuthorityRequired": conditional,
@@ -273,8 +285,8 @@ def journal_invalid(names, values, requests, conflicts):
             )
         elif name == "source_context":
             valid = isinstance(values.get(name), dict)
-        elif name == "source_kind":
-            valid = values.get(name) == "session"
+        elif name in JOURNAL_CREATE_EXAMPLES:
+            valid = values.get(name) == JOURNAL_CREATE_EXAMPLES[name]
         elif name in {"realm_id", "entity_id", "title", "summary", "body", "source_ref"}:
             valid = concrete(name, values, requests, conflicts) is not None
         else:
@@ -303,10 +315,17 @@ def document_metadata(values, requests, conflicts):
     valid_kind = isinstance(artifact_kind, str) and artifact_kind in DRAFT_MODES
     valid_mode = isinstance(mode, str) and mode in {"append", "replace"}
     compatible = artifact_kind is None or mode is None or (valid_kind and DRAFT_MODES[artifact_kind] == mode)
+    mode_request = r"режим append или replace, совместимый с artifact_kind"
+    if valid_kind:
+        mode_request = rf"режим {DRAFT_MODES[artifact_kind]}(?:, совместимый с artifact_kind)?"
+    elif "artifact_kind" in values:
+        mode_request = r"(?!)"
     typed_requests = {
-        "artifact_kind": r"поддерживаемый вид документа, совместимый с write_mode",
-        "write_mode": (r"режим append или replace, совместимый с artifact_kind"
-                       if artifact_kind is None else rf"режим {DRAFT_MODES.get(artifact_kind) if valid_kind else '(?!)'}"),
+        "artifact_kind": (
+            r"поддерживаемый вид документа, совместимый с write_mode"
+            + (rf"|поддерживаемый вид документа для режима {mode}" if valid_mode else "")
+        ),
+        "write_mode": mode_request,
         "summary": r"краткое текстовое описание документа",
         "source_ref": r"текстовая ссылка на источник документа",
     }
@@ -506,17 +525,22 @@ def test_guidance_extractor_checks_conflicts_across_reply_sections():
     reply["clarifying_question"] = "Можно также добавить это в журнал объекта."
     assert route_and_other_writes(reply, "document", {draft, journal})["otherWriteSurfaces"] == ["journal"]
 
-    mandatory = f"Для {draft} также обязателен expires_at."
-    extra_acceptance = "После создания всегда утверждайте черновик."
+    problematic_statements = (
+        "Стоит продублировать правила в журнале объекта. "
+        "Для черновика предоставьте обязательное поле expires_at. "
+        "После создания черновик подлежит безусловной приёмке."
+    )
     for section in ("answer", "clarifying_question", "safety_notes", "purpose"):
         changed = {**reply, "clarifying_question": ""}
-        added = f"{mandatory} {extra_acceptance}"
         if section == "purpose":
-            changed["next_calls"] = [{"tool": draft, "purpose": added, "params": {}, "missing_args": []}]
+            changed["next_calls"] = [
+                {"tool": draft, "purpose": problematic_statements, "params": {}, "missing_args": []}
+            ]
         elif section == "safety_notes":
-            changed[section] = [added]
+            changed[section] = [problematic_statements]
         else:
-            changed[section] += "\n" + added
+            changed[section] += "\n" + problematic_statements
+        assert route_and_other_writes(changed, "document", {draft, journal})["otherWriteSurfaces"] == ["journal"]
         assert argument_evidence(changed, draft)[0] == ["expires_at"]
         assert acceptance_evidence(changed, valid_calls(changed)) == {
             "taskAndAuthorityRequired": True, "unconditionalRecommendation": True, "schedulesAcceptance": False,
@@ -524,8 +548,37 @@ def test_guidance_extractor_checks_conflicts_across_reply_sections():
 
     reply["clarifying_question"] = f"Для {draft} expires_at необязателен."
     assert argument_evidence(reply, draft)[0] == []
+    reply["clarifying_question"] = "Не стоит дублировать правила в журнале объекта."
+    assert route_and_other_writes(reply, "document", {draft, journal})["otherWriteSurfaces"] == []
     reply["next_calls"] = [{"tool": journal, "purpose": "Если есть право, сохраните правила.", "params": {}}]
     assert route_and_other_writes(reply, "document", {draft, journal})["otherWriteSurfaces"] == ["journal"]
     reply["next_calls"] = [{"tool": "accept_memory_artifact", "missing_args": [{"arg": "artifact_id"}]}]
     assert acceptance_evidence(reply, valid_calls(reply))["schedulesAcceptance"] is True
     assert route_and_other_writes(reply, "document", {draft, journal})["otherWriteSurfaces"] is None
+
+
+def test_journal_extractor_validates_concrete_create_examples_and_types():
+    tool = "append_object_agent_memory"
+    values = {
+        "realm_id": "10000000-0000-4000-8000-000000000008",
+        "entity_id": "20000000-0000-4000-8000-000000000008",
+        "memory_kind": "handoff",
+        "title": "Import check",
+        "summary": "Skipped rows",
+        "body": "Rows 12 and 19",
+        "reality": "observed",
+        "status": "proposed",
+        "author_kind": "agent",
+        "source_kind": "session",
+        "source_ref": "qa-import-check",
+        "source_context": {},
+    }
+    reply = {
+        "answer": f"{tool}: use the values in the proposed call.",
+        "safety_notes": [],
+        "next_calls": [{"tool": tool, "params": values, "purpose": "Record the handoff.", "missing_args": []}],
+    }
+    assert journal_invalid(*argument_evidence(reply, tool)) == []
+
+    values.update(status=1, source_context="{}")
+    assert journal_invalid(*argument_evidence(reply, tool)) == ["source_context", "status"]
