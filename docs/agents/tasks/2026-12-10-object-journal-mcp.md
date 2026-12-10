@@ -39,4 +39,21 @@ The independent implementation reviewer owns the next review. The controller
 runs the registered selected test and evaluates candidate and PREPROD QA under
 their assigned gates.
 
-Commit description (EN): Add object journal tools and import guidance
+## Review repair
+
+- Applied MEM-08 findings MCP-01 and MCP-02 from review artifact
+  `dea87c85-b696-4f89-bf48-c364b131adc8` on attempt parent
+  `1f73f3e61cb944967ce996bc8853e0c7f66b22ed`.
+- Preserved explicit realm targets in draft guidance. Valid arrays take
+  precedence over scalar and object binding. Explicit invalid arrays require
+  clarification. The planner still checks owner confirmation and safety mode
+  before drafting and checks lifecycle intent separately.
+- Added regressions in `tests/test_agent_contract.py` and
+  `tests/test_qa_memory_tools_and_guidance.py`. The four approved questions,
+  synthetic caller and raw replies remain the basis of the selected observation.
+- Direct builder and extractor checks, compilation and whitespace checks
+  passed. Pytest collection still requires FastMCP in the registered executor.
+- Next owner remains the independent implementation reviewer. The controller
+  runs the registered checks and evaluates the selected observations.
+
+Commit description (EN): Preserve draft targets and detect conflicting memory guidance

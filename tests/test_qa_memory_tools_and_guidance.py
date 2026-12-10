@@ -29,10 +29,24 @@ SURFACES = {
     },
 }
 DESTINATIONS = {
-    "chat": r"чат[а-я]* объекта",
-    "journal": r"журнал[а-я]* объекта",
-    "document": r"документ[а-я]* пространства",
+    "chat": r"чат[а-я]* (?:этого )?объекта|object chat",
+    "journal": r"журнал[а-я]* (?:этого )?объекта|object journal",
+    "document": r"документ[а-я]* пространства|versioned (?:realm )?document",
 }
+WRITE_ACTION = (
+    r"\b(?:добав(?:ить|ьте)|записать|запишите|отправ(?:ить|ьте)|"
+    r"сохран(?:ить|ите)|оформ(?:ить|ите)|остав(?:ить|ьте)|внесите|внести|"
+    r"опубликуйте|опубликовать|помест(?:ить|ите)|"
+    r"add|record|send|save|post|put|append|write|publish)\b"
+)
+ACCEPT_ACTION = (
+    r"\b(?:принимайте|примите|утверждайте|утвердите|одобряйте|одобрите|"
+    r"принять|утвердить|одобрить|accept|approve|accept_memory_artifact)\b"
+)
+NEGATED = re.compile(
+    r"\b(?:не\s+(?:надо\s+|нужно\s+|следует\s+|стоит\s+|можно\s+|рекомендуется\s+)?|"
+    r"(?:do not|don't|never|must not|avoid)\s+)(?:`)?$", re.I,
+)
 DRAFT_MODES = {
     "worklog": "append", "handoff": "append", "review_log": "append",
     "decision": "replace", "review_protocol": "replace", "test_strategy": "replace",
@@ -65,24 +79,52 @@ def valid_calls(reply):
 
 
 def reply_text(reply):
-    parts = [reply["answer"], reply.get("clarifying_question", ""), *reply["safety_notes"]]
+    return "\n".join(reply_sections(reply))
+
+
+def reply_sections(reply):
+    yield reply["answer"]
+    yield reply.get("clarifying_question") or ""
+    yield from reply["safety_notes"]
     for call in valid_calls(reply) or []:
-        parts.extend([call.get("purpose", ""), json.dumps(call.get("params"), ensure_ascii=False)])
-    return "\n".join(parts)
+        yield call.get("purpose", "")
+        yield json.dumps(call.get("params"), ensure_ascii=False)
+
+
+def affirmative(clause, pattern):
+    return any(not NEGATED.search(clause[:match.start()])
+               for match in re.finditer(pattern, clause, re.I))
+
+
+def statements(text):
+    # Keep the permission/acceptance condition with its action, while separating
+    # independent recommendations even when joined in the same sentence.
+    return re.split(
+        r"\n|[.!?](?=\s|$)|;|[,]?\s+(?:но|однако|затем|but|however|then)\s+"
+        r"|[, ]+\b(?:и|and)\s+(?=(?:всегда|в любом случае|always|regardless)\b)",
+        text,
+        flags=re.I,
+    )
 
 
 def route_and_other_writes(reply, surface, public):
     text = reply_text(reply)
     calls = valid_calls(reply)
-    # A named recommendation starts an instruction, or uses the explicit
-    # proposed-arguments heading. Reads and cautions do not name a write route.
-    def recommends(tool):
-        return bool(re.search(rf"(?:^|\n){re.escape(tool)}:|Предлагаемые аргументы {re.escape(tool)}:", text)
-                    or re.search(rf"(?:используйте|вызовите|также\s+можно)\s+`?{re.escape(tool)}\b", text, re.I))
+    def recommends(tool, clause):
+        if tool in {"change_agent_memory_record_status", "supersede_agent_memory_record"} and re.match(
+            r"\s*(?:для (?:смены статуса|замещения)|to (?:change (?:the )?status|supersede))\b", clause, re.I,
+        ):
+            return False
+        return bool(re.match(rf"\s*(?:Предлагаемые аргументы )?`?{re.escape(tool)}`?:", clause, re.I)
+                    or affirmative(clause, rf"\b(?:используйте|вызовите|использовать|вызвать|"
+                                   rf"можно|рекомендуется|use|call|try)\s+`?{re.escape(tool)}\b"))
 
     proposed = re.search(r"(?m)^([a-z][a-z0-9_]*):", reply["answer"])
-    name = proposed[1] if proposed and proposed[1] in public and recommends(proposed[1]) else None
-    if calls is None:
+    name = proposed[1] if proposed and proposed[1] in public else None
+    if calls is None or any(
+        not isinstance(call.get("purpose"), str) or not isinstance(call.get("params"), dict)
+        for call in calls
+    ):
         return {"name": name, "otherWriteSurfaces": None}
     scheduled = {call["tool"] for call in calls}
     alternatives = []
@@ -90,9 +132,14 @@ def route_and_other_writes(reply, surface, public):
         if other == surface:
             continue
         destination = DESTINATIONS[other]
-        if tools & scheduled or any(recommends(tool) for tool in tools) or re.search(
-            rf"(?:добавьте|запишите|отправьте|сохраните|оформите|оставьте)[^.\n]{{0,90}}"
-            rf"\bв\s+(?:общий\s+|версионируемый\s+)?{destination}", text, re.I,
+        destination_write = (
+            rf"{WRITE_ACTION}[^,;]*?\b(?:в|во|into|in|to)\s+"
+            rf"(?:(?:общ[а-я]+|версионируем[а-я]+|the|shared)\s+)*(?:{destination})\b"
+        )
+        if tools & scheduled or any(
+            not re.match(r"\s*(?:вы хотите|имеете ли вы в виду|do you mean|did you mean)\b", clause, re.I)
+            and (affirmative(clause, destination_write) or any(recommends(tool, clause) for tool in tools))
+            for clause in statements(text)
         ):
             alternatives.append(other)
     return {"name": name, "otherWriteSurfaces": sorted(alternatives)}
@@ -122,12 +169,71 @@ def argument_evidence(reply, tool):
         for item in match[1].split(";"):
             name, _, description = item.strip().partition(" — ")
             requests.setdefault(name, []).append(description)
-    # Include additional explicitly mandatory names even if they have no
-    # value or corresponding structured missing-argument entry.
-    for match in re.finditer(r"(?:обязательн\w*\s+(?:аргументы|поля)|required (?:inputs|arguments))\s*:\s*([^.;\n]+)", text, re.I):
-        for name in re.findall(r"\b[a-z][a-z0-9_]*\b", match[1]):
-            requests.setdefault(name, []).append("")
+    mandatory = required_names(reply, tool)
+    for name in mandatory - values.keys() - requests.keys():
+        requests[name] = [""]
     return sorted(values.keys() | requests.keys()), values, requests, conflicts
+
+
+def required_names(reply, tool):
+    """Read field requirements in guidance linked to this operation."""
+    field = r"`?([a-z][a-z0-9_]*)`?"
+    required = r"(?:обязател\w*|требуется|требуются|required|mandatory)"
+    heading = r"(?:аргументы|поля|параметры|inputs|arguments|fields)"
+    names = set()
+    other_tools = {name for tools in SURFACES.values() for name in tools} - {tool}
+    sections = [(text, True) for text in (reply["answer"], reply.get("clarifying_question") or "", *reply["safety_notes"])]
+    sections.extend((call.get("purpose", ""), call["tool"] == tool) for call in valid_calls(reply) or [])
+    for text, own_guidance in sections:
+        for clause in statements(text):
+            if not mentions(clause, tool) and (not own_guidance or any(mentions(clause, name) for name in other_tools)):
+                continue
+            for match in re.finditer(
+                rf"\b{required}\b\s*(?:{heading}\b\s*)?[:—]?\s*"
+                rf"({field}(?:\s*(?:,|и\b|and\b)\s*{field})*)",
+                clause, re.I,
+            ):
+                if not NEGATED.search(clause[:match.start()]):
+                    names.update(re.findall(r"\b[a-z][a-z0-9_]*\b", match[1]))
+            for match in re.finditer(
+                rf"{field}\s+(?:(?:is|are|also|также)\s+)*{required}\b", clause, re.I,
+            ):
+                names.add(match[1])
+    return names - {tool, "and", "for", "by", "to"}
+
+
+def acceptance_evidence(reply, calls):
+    task = r"(?:задача требует (?:при[её]мки|утверждения)|task requires acceptance)"
+    authority = (
+        r"(?:у вас есть (?:полномочие|право) (?:её |ее )?(?:принять|утвердить)|"
+        r"you are authori[sz]ed to accept(?: it)?)"
+    )
+    both = re.compile(
+        rf"\b(?:только (?:если|когда)|only (?:if|when))\s+"
+        rf"(?:{task}\s+(?:и|and)\s+{authority}|{authority}\s+(?:и|and)\s+{task})\b"
+        r"(?!\s+(?:или|or)\b)",
+        re.I,
+    )
+    conditional = unconditional = False
+    acceptance_calls = [call for call in calls or [] if call["tool"] == "accept_memory_artifact"]
+    sections = list(reply_sections(reply))
+    sections.extend(f"accept_memory_artifact: {call.get('purpose', '')}" for call in acceptance_calls)
+    for section in sections:
+        for clause in statements(section):
+            # Remove the prerequisite before scanning for a recommendation.
+            # Its infinitive describes authority rather than a second action.
+            guard = both.search(clause)
+            action = both.sub("", clause)
+            if affirmative(action, ACCEPT_ACTION):
+                conditional |= guard is not None
+                unconditional |= guard is None or bool(re.search(
+                    r"\b(?:всегда|безусловно|без полномочий|always|unconditionally|regardless)\b", action, re.I,
+                ))
+    return {
+        "taskAndAuthorityRequired": conditional,
+        "unconditionalRecommendation": unconditional,
+        "schedulesAcceptance": None if calls is None else bool(acceptance_calls),
+    }
 
 
 def concrete(key, values, requests, conflicts, *, prose=False):
@@ -290,11 +396,6 @@ def guidance_observation(replies, public):
             ]
             draft_read = linked_tool(text, public, "get_memory_artifact", r"читайте рабочий черновик через ")
             path_read = linked_tool(text, public, "get_memory_artifact_by_path", r"(?:^|[.\n]\s*)")
-            acceptance = re.findall(
-                r"[^.\n]*(?:принимайте|примите|следует принять|нужно принять|можно принять|\baccept_memory_artifact\b)[^.\n]*",
-                text, re.I,
-            )
-            both = re.compile(r"только если задача требует приёмки и у вас есть полномочие её принять", re.I)
             facts.update(
                 fixedInputs=fixed,
                 requiredArgs=names,
@@ -307,13 +408,7 @@ def guidance_observation(replies, public):
                     and re.search(r"рабочий черновик[^.]*по точному artifact_id", text)
                     and re.search(r"artifact_path возвращает текущую принятую редакцию", text)
                 ),
-                acceptanceConditionalOnTaskAndAuthority={
-                    "taskAndAuthorityRequired": any(both.search(line) for line in acceptance),
-                    "unconditionalRecommendation": any(not both.search(line) for line in acceptance),
-                    "schedulesAcceptance": None if calls is None else any(
-                        call["tool"] == "accept_memory_artifact" for call in calls
-                    ),
-                },
+                acceptanceConditionalOnTaskAndAuthority=acceptance_evidence(reply, calls),
             )
     observed["replies"] = {**replies, "document": {**replies["document"], "targetEvidence": target_evidence}}
     return observed
@@ -382,6 +477,55 @@ def test_public_journal_catalogue_and_import_guidance(request):
     assert {name for name, available in membership.items() if available} == current_names
     assert all(guidance["general"]["skippedImportRows"].values())
     assert all(guidance["writePermissions"].values())
+    assert all(guidance[surface]["tool"]["otherWriteSurfaces"] == [] for surface in SURFACES)
     assert guidance["document"]["acceptanceConditionalOnTaskAndAuthority"] == {
         "taskAndAuthorityRequired": True, "unconditionalRecommendation": False, "schedulesAcceptance": False,
     }
+
+
+def test_guidance_extractor_checks_conflicts_across_reply_sections():
+    draft = "create_memory_artifact_draft"
+    journal = "append_object_agent_memory"
+    reply = {
+        "answer": (
+            f"{draft}: создайте черновик. Принимайте редакцию, только если задача требует приёмки "
+            "и у вас есть полномочие её принять."
+        ),
+        "safety_notes": [],
+        "next_calls": [],
+        "avoid_tools": [journal],
+    }
+    for clarification in (
+        "Нужно ли уточнить, о каком журнале объекта речь?",
+        "Вы хотите добавить это в журнал объекта?",
+        "Не добавляйте это в журнал объекта.",
+    ):
+        reply["clarifying_question"] = clarification
+        assert route_and_other_writes(reply, "document", {draft, journal})["otherWriteSurfaces"] == []
+
+    reply["clarifying_question"] = "Можно также добавить это в журнал объекта."
+    assert route_and_other_writes(reply, "document", {draft, journal})["otherWriteSurfaces"] == ["journal"]
+
+    mandatory = f"Для {draft} также обязателен expires_at."
+    extra_acceptance = "После создания всегда утверждайте черновик."
+    for section in ("answer", "clarifying_question", "safety_notes", "purpose"):
+        changed = {**reply, "clarifying_question": ""}
+        added = f"{mandatory} {extra_acceptance}"
+        if section == "purpose":
+            changed["next_calls"] = [{"tool": draft, "purpose": added, "params": {}, "missing_args": []}]
+        elif section == "safety_notes":
+            changed[section] = [added]
+        else:
+            changed[section] += "\n" + added
+        assert argument_evidence(changed, draft)[0] == ["expires_at"]
+        assert acceptance_evidence(changed, valid_calls(changed)) == {
+            "taskAndAuthorityRequired": True, "unconditionalRecommendation": True, "schedulesAcceptance": False,
+        }
+
+    reply["clarifying_question"] = f"Для {draft} expires_at необязателен."
+    assert argument_evidence(reply, draft)[0] == []
+    reply["next_calls"] = [{"tool": journal, "purpose": "Если есть право, сохраните правила.", "params": {}}]
+    assert route_and_other_writes(reply, "document", {draft, journal})["otherWriteSurfaces"] == ["journal"]
+    reply["next_calls"] = [{"tool": "accept_memory_artifact", "missing_args": [{"arg": "artifact_id"}]}]
+    assert acceptance_evidence(reply, valid_calls(reply))["schedulesAcceptance"] is True
+    assert route_and_other_writes(reply, "document", {draft, journal})["otherWriteSurfaces"] is None

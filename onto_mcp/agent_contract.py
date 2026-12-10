@@ -1667,7 +1667,9 @@ def _bug_comment(question: str) -> str:
 _CHAT_SURFACE = re.compile(r"чат[а-я]* объекта|object chat", re.IGNORECASE)
 _JOURNAL_SURFACE = re.compile(r"журнал[а-я]* объекта|object journal|\bappend_object_agent_memory\b", re.IGNORECASE)
 _DOCUMENT_SURFACE = re.compile(r"правила.*спецификаци|документ[а-я]* пространства|versioned (?:realm )?document", re.IGNORECASE)
+_DOCUMENT_WRITE = re.compile(r"\s*(?:оформи|напиши|создай|(?:please )?(?:draft|create|write))\b", re.I)
 _IMPORT_ROWS = re.compile(r"пропущенн[а-я]* строк[а-я]* импорт|skipped import rows", re.IGNORECASE)
+_OMITTED = object()
 _DRAFT_FIELDS = {
     "artifact_kind": "поддерживаемый вид документа, совместимый с write_mode",
     "write_mode": "режим append или replace, совместимый с artifact_kind",
@@ -1717,7 +1719,7 @@ def _object_memory_guidance(
     if sum((chat, journal, document)) != 1:
         return None
     if not re.match(
-        r"\s*(?:спроси|оставь|запиши|оформи|напиши|(?:please )?(?:ask|leave|post|record|append|write|draft|create))\b",
+        r"\s*(?:спроси|оставь|запиши|оформи|напиши|создай|(?:please )?(?:ask|leave|post|record|append|write|draft|create))\b",
         question,
         re.IGNORECASE,
     ):
@@ -1771,19 +1773,9 @@ def _object_memory_guidance(
         )
         params["body"] = params["body"] or _guidance_match(question, r"(?:текст|text)\s*:\s*([^\n]+?)"
             r"(?=\.\s*(?:Опиши|Describe)\b|[;\n]|$)")
-        targets = _guidance_json_value(question, "targets")
-        if (
-            isinstance(targets, list) and targets
-            and all(isinstance(target, dict)
-                    and target.get("target_kind") in ("realm", "template", "entity", "diagram")
-                    and isinstance(target.get("target_id"), str)
-                    and _REALM_UUID_RE.fullmatch(target["target_id"])
-                    and isinstance(target.get("role", "primary"), str)
-                    for target in targets)
-        ):
+        targets = _guidance_document_targets(question, entity_id)
+        if targets is not None:
             params["targets"] = targets
-        elif targets is None and entity_id:
-            params["targets"] = [{"target_kind": "entity", "target_id": entity_id}]
         fields = _DRAFT_FIELDS
         permission = "создайте черновик, только если у вас есть право записи документа"
         readback = (
@@ -1792,12 +1784,15 @@ def _object_memory_guidance(
             "Принимайте эту редакцию, только если задача требует приёмки и у вас есть полномочие её принять."
         )
         # Use the established draft and lifecycle gates for explicitly supplied complete requests.
-        if all(params.get(key) for key in fields) and _memory_create_requested(question):
-            planned = _memory_next_calls(question, mode, contract)
-            if planned and planned[0]["tool"] == tool:
-                calls = planned
-                calls[0]["params"].update(params)
-                calls[0]["purpose"] = permission
+        if (all(params.get(key) for key in fields)
+                and (_DOCUMENT_WRITE.match(question) or _memory_create_requested(question))
+                and _memory_high_risk_allowed(contract, mode, question)):
+            draft_params = dict(params)
+            predecessor = _named_input_value(question, "supersedes_artifact_id")
+            if predecessor:
+                draft_params["supersedes_artifact_id"] = predecessor
+            calls = _memory_create_plan(question, mode, contract, draft_params)
+            calls[0]["purpose"] = permission
 
     supplied = {key: value for key, value in params.items() if value or key == "source_context"}
     missing = {key: description for key, description in fields.items() if key not in supplied}
@@ -1838,14 +1833,42 @@ def _object_memory_guidance(
     return response
 
 
-def _guidance_json_value(question: str, name: str) -> Any:
-    assignment = re.search(rf"\b{re.escape(name)}\b\s*[:=]\s*", question, re.IGNORECASE)
+def _guidance_document_targets(question: str, entity_id: str) -> list[dict[str, Any]] | None:
+    targets = _guidance_json_value(question, "targets", default=_OMITTED)
+    if targets is _OMITTED:
+        has_id, target_id = _named_scalar_assignment(question, "target_id")
+        has_kind, target_kind = _named_scalar_assignment(question, "target_kind")
+        if has_id or has_kind:
+            if not has_id and target_kind == "entity":
+                target_id = entity_id
+            targets = [{
+                "target_kind": target_kind.lower() if has_kind else "entity",
+                "target_id": target_id,
+                "role": _named_input_value(question, "role") or "primary",
+            }]
+        elif entity_id:
+            targets = [{"target_kind": "entity", "target_id": entity_id}]
+    if isinstance(targets, list) and targets and all(
+        isinstance(target, dict)
+        and target.get("target_kind") in ("realm", "template", "entity", "diagram")
+        and isinstance(target.get("target_id"), str)
+        and _REALM_UUID_RE.fullmatch(target["target_id"])
+        and isinstance(target.get("role", "primary"), str)
+        for target in targets
+    ):
+        return targets
+    return None
+
+
+def _guidance_json_value(question: str, name: str, *, default: Any = None) -> Any:
+    label = re.escape(name)
+    assignment = re.search(rf'(?:"{label}"|\b{label}\b)\s*(?:[:=]|\bis\b)\s*', question, re.IGNORECASE)
     if assignment is not None:
         try:
             return json.JSONDecoder().raw_decode(question[assignment.end():])[0]
         except ValueError:
-            return ""
-    return None
+            return None
+    return default
 
 
 def _guidance_match(question: str, pattern: str) -> str:
@@ -1877,10 +1900,7 @@ def _memory_next_calls(
         return []
 
     if _memory_create_inputs_ready(question) and _memory_high_risk_allowed(contract, effective_safety_mode, question):
-        next_calls = _memory_create_draft_next_calls(question)
-        if _memory_lifecycle_requested(question) and _memory_lifecycle_allowed(contract, effective_safety_mode, question):
-            next_calls.extend(_memory_submit_accept_next_calls(question, start_step=len(next_calls) + 1))
-        return next_calls
+        return _memory_create_plan(question, effective_safety_mode, contract, _memory_create_params(question))
 
     if (
         _memory_lifecycle_requested(question)
@@ -1948,14 +1968,16 @@ def _memory_read_next_calls(question: str) -> list[dict[str, Any]]:
     return calls
 
 
-def _memory_create_draft_next_calls(question: str) -> list[dict[str, Any]]:
-    realm_id = _named_input_value(question, "realm_id")
-    return [
+def _memory_create_plan(
+    question: str, mode: str, contract: dict[str, Any], params: dict[str, Any],
+) -> list[dict[str, Any]]:
+    realm_id = params["realm_id"]
+    calls = [
         _next_call(
             1,
             "create_memory_artifact_draft",
             "Create the owner-approved MemoryArtifact draft using the exact realm, artifact path, body, summary, source, and target.",
-            params=_memory_create_params(question),
+            params=params,
         ),
         _next_call(
             2,
@@ -1965,11 +1987,12 @@ def _memory_create_draft_next_calls(question: str) -> list[dict[str, Any]]:
             missing_args=[_missing_arg("artifact_id", "create_memory_artifact_draft")],
         ),
     ]
+    if _memory_lifecycle_requested(question) and _memory_lifecycle_allowed(contract, mode, question):
+        calls.extend(_memory_submit_accept_next_calls(realm_id, params["artifact_path"], start_step=len(calls) + 1))
+    return calls
 
 
-def _memory_submit_accept_next_calls(question: str, *, start_step: int) -> list[dict[str, Any]]:
-    realm_id = _named_input_value(question, "realm_id")
-    artifact_path = _named_input_value(question, "artifact_path")
+def _memory_submit_accept_next_calls(realm_id: str, artifact_path: str, *, start_step: int) -> list[dict[str, Any]]:
     calls = [
         _next_call(
             start_step,

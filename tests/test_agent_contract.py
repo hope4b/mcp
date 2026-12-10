@@ -1137,6 +1137,39 @@ class AgentContractTests(unittest.TestCase):
         self.assertNotIn("supersedes_artifact_id", create_call["params"])
         self.assertNotIn("clarifying_question", response)
 
+    def test_versioned_document_guidance_preserves_explicit_targets_and_draft_gate(self) -> None:
+        object_id = "779d76ca-c037-45af-8d6b-d919f2eecbc5"
+        question = (
+            f"Create a versioned realm document. realm_id={REALM_ID}; node_id={object_id}; "
+            "artifact_path=qa/import/rules; artifact_kind=decision; write_mode=replace; "
+            "body=Import rules; summary=Import specification; source_ref=import-check;"
+        )
+        scalar = f" target_kind=realm; target_id={REALM_ID};"
+        realm_target = {"target_kind": "realm", "target_id": REALM_ID, "role": "primary"}
+        object_target = {"target_kind": "entity", "target_id": object_id}
+        cases = (
+            (scalar, [realm_target]),
+            ("", [object_target]),
+            (scalar + f" targets={json.dumps([object_target, realm_target])};", [object_target, realm_target]),
+        )
+        for binding, expected in cases:
+            with self.subTest(binding=binding):
+                response = build_how_to_response(question + binding + " Owner approved.", "write_intent")
+                self.assertEqual(_next_tools(response), ["create_memory_artifact_draft", "get_memory_artifact"])
+                self.assertEqual(response["next_calls"][0]["params"]["targets"], expected)
+                self.assertNotIn("clarifying_question", response)
+
+        for value in ("null", "[]", "{", '"not an array"'):
+            with self.subTest(invalid_targets=value):
+                response = build_how_to_response(
+                    question + scalar + f" targets={value}; Owner approved.", "write_intent",
+                )
+                self.assertEqual(_next_tools(response), [])
+                self.assertIn("targets", response["clarifying_question"])
+
+        self.assertEqual(_next_tools(build_how_to_response(question + scalar, "write_intent")), [])
+        self.assertEqual(_next_tools(build_how_to_response(question + scalar + " Owner approved.", "read_only")), [])
+
     def test_reviewable_successor_carries_predecessor_through_create_then_review_lifecycle(self) -> None:
         predecessor_id = "123e4567-e89b-12d3-a456-426614174001"
         response = api_resources.how_to_use_onto_mcp(
