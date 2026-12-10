@@ -25,8 +25,10 @@ without requiring a matching Python patch version. A dependency change that
 changes public metadata or envelopes still fails the comparison and requires
 review; do not regenerate the golden merely to obtain a pass.
 
-The only permitted inventory addition is `create_relations_batch`. The
-regression neither removes that tool from the live probe nor filters fields
-from existing tool records. Batch-specific schema/envelope checks remain in
-`tests/test_relation_batch.py`. An unrelated addition, removal, or change to an
-existing record must fail.
+The inventory assertion permits the approved relation batch addition and the
+object journal replacement of the two legacy AgentMemory readers with four
+journal tools. The original golden remains the baseline for all preserved
+tools. Batch behavior is checked in `tests/test_relation_batch.py`. Object
+journal behavior and its public catalogue are checked in
+`tests/test_agent_memory_tools.py` and `tests/test_qa_memory_tools_and_guidance.py`.
+An unrelated addition, removal or change to an existing record fails.

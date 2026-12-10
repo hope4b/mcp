@@ -295,7 +295,7 @@ def test_real_fastmcp_oauth_transport_metadata_helpers_and_resources():
                 return decoded(response)["result"]
 
             tools = rpc("tools/list", {})["tools"]
-            assert len(tools) == 70
+            assert len(tools) == 72
             read = [t for t in tools if t["annotations"]["readOnlyHint"]]
             assert {t["name"] for t in read} == EXPECTED_READ
             assert {t["name"] for t in tools} == EXPECTED_READ | EXPECTED_WRITE

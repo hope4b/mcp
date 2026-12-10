@@ -285,3 +285,13 @@
 - No credential fallback, provider upgrade, new configuration switch, altered
   authorization scopes or infrastructure change is introduced. Independent
   review and separately authorized PREPROD rollout remain required.
+
+## 2026-12-10 - Expose the shared object journal
+
+- The approved component contract replaces target search and generic AgentMemory
+  record lookup with a paged object journal and three record mutations.
+- Core owns record order, authorship, status transitions and atomic supersession.
+  MCP forwards the page intact and supplies an object target on append when needed.
+- Chat messages, shared journal entries and versioned documents have distinct
+  write permissions and readback routes. Accepting a document revision requires
+  a task that calls for acceptance and authority to accept it.

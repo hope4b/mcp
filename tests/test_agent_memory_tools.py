@@ -1,261 +1,90 @@
-from __future__ import annotations
+from unittest.mock import Mock, patch
 
-import inspect
-import sys
-import types
-import unittest
-from unittest.mock import patch
-
-if "requests" not in sys.modules:
-    requests_stub = types.ModuleType("requests")
-
-    class _HTTPError(Exception):
-        def __init__(self, response=None) -> None:
-            super().__init__("stub http error")
-            self.response = response
-
-    class _RequestsExceptions:
-        HTTPError = _HTTPError
-
-    def _unexpected_request(*args, **kwargs):
-        raise AssertionError("requests.request should not be called in these tests")
-
-    requests_stub.exceptions = _RequestsExceptions()
-    requests_stub.request = _unexpected_request
-    sys.modules["requests"] = requests_stub
-
-if "fastmcp" not in sys.modules:
-    fastmcp_stub = types.ModuleType("fastmcp")
-    fastmcp_server_stub = types.ModuleType("fastmcp.server")
-    fastmcp_server_context_stub = types.ModuleType("fastmcp.server.context")
-    fastmcp_server_dependencies_stub = types.ModuleType("fastmcp.server.dependencies")
-
-    class _FastMCP:
-        def __init__(self, name: str) -> None:
-            self.name = name
-
-        def tool(self, fn):
-            return fn
-
-        def resource(self, *args, **kwargs):
-            def decorator(fn):
-                return fn
-
-            return decorator
-
-    class _Context:
-        pass
-
-    def _default_get_http_request():
-        raise RuntimeError("no request")
-
-    fastmcp_stub.FastMCP = _FastMCP
-    fastmcp_server_context_stub.Context = _Context
-    fastmcp_server_dependencies_stub.get_http_request = _default_get_http_request
-    sys.modules["fastmcp"] = fastmcp_stub
-    sys.modules["fastmcp.server"] = fastmcp_server_stub
-    sys.modules["fastmcp.server.context"] = fastmcp_server_context_stub
-    sys.modules["fastmcp.server.dependencies"] = fastmcp_server_dependencies_stub
+import pytest
+from requests import Response
 
 from onto_mcp import api_resources
 
 
-REALM_ID = "000ba00a-00a0-0a00-a000-000a0a0a0aa3"
-TARGET_ID = "123e4567-e89b-12d3-a456-426614174000"
-RECORD_ID = "123e4567-e89b-12d3-a456-426614174001"
+REALM = "10000000-0000-4000-8000-000000000008"
+ENTITY = "abcdef00-0000-4000-8000-000000000008"
+RECORD = "30000000-0000-4000-8000-000000000008"
+OTHER = "40000000-0000-4000-8000-000000000008"
+BASE = f"{api_resources.ONTO_API_BASE}/realm/{REALM}"
+FIELDS = {
+    "memory_kind": "handoff", "title": "Import check", "summary": "Skipped rows",
+    "body": "Rows 12 and 19", "reality": "observed", "status": "proposed", "author_kind": "agent",
+    "source_kind": "session", "source_ref": "qa-import-check", "source_context": {},
+}
 
 
-class AgentMemoryToolTests(unittest.TestCase):
-    def test_search_agent_memory_calls_only_dedicated_endpoint_with_required_target_scope(self) -> None:
-        captured: dict[str, object] = {}
-
-        def fake_request(method: str, url: str, *, json_payload=None, timeout=30, **kwargs):
-            captured["method"] = method
-            captured["url"] = url
-            captured["json_payload"] = json_payload
-            captured["timeout"] = timeout
-            captured["kwargs"] = kwargs
-            return {
-                "items": [
-                    {
-                        "id": RECORD_ID,
-                        "schema_version": "1",
-                        "realm_id": REALM_ID,
-                        "memory_kind": "worklog",
-                        "title": "Implementation note",
-                        "summary": "Search wrapper added.",
-                        "body": None,
-                        "targets": [{"target_kind": "entity", "target_id": TARGET_ID, "role": "primary"}],
-                        "reality": "as_is",
-                        "status": "accepted",
-                        "author_kind": "agent",
-                        "author_id": "agent-1",
-                        "source_kind": "session",
-                        "source_ref": "thread-1",
-                        "source_context": {},
-                        "created_at": "2026-06-09T20:00:00Z",
-                    }
-                ],
-                "total": 1,
-                "first": 0,
-                "offset": 100,
-            }
-
-        with patch.object(api_resources, "ONTO_API_BASE", "https://onto.example/api/core"), patch.object(
-            api_resources, "_request_json", side_effect=fake_request
-        ):
-            result = api_resources.search_agent_memory(REALM_ID, "entity", TARGET_ID)
-
-        self.assertEqual(captured["method"], "POST")
-        self.assertEqual(captured["url"], f"https://onto.example/api/core/realm/{REALM_ID}/agent-memory/search")
-        self.assertNotIn("/chat/", str(captured["url"]))
-        self.assertEqual(
-            captured["json_payload"],
-            {
-                "target_kind": "entity",
-                "target_id": TARGET_ID,
-                "first": 0,
-                "offset": 100,
-            },
-        )
-        self.assertIn("Found 1 agent memory record", result)
-        self.assertIn("status: accepted", result)
-        self.assertIn("reality: as_is", result)
-        self.assertIn('"body": null', result)
-
-    def test_search_agent_memory_passes_only_supplied_optional_filters(self) -> None:
-        captured: dict[str, object] = {}
-
-        def fake_request(method: str, url: str, *, json_payload=None, **kwargs):
-            captured["json_payload"] = json_payload
-            return {"items": [], "total": 0, "first": 25, "offset": 50}
-
-        with patch.object(api_resources, "_request_json", side_effect=fake_request):
-            api_resources.search_agent_memory(
-                REALM_ID,
-                "diagram",
-                TARGET_ID,
-                memory_kind="decision",
-                status="accepted",
-                reality="to_be",
-                author_id="agent-1",
-                source_ref="thread-1",
-                branch_id="branch-a",
-                query="important",
-                first=25,
-                offset=50,
-            )
-
-        self.assertEqual(
-            captured["json_payload"],
-            {
-                "target_kind": "diagram",
-                "target_id": TARGET_ID,
-                "first": 25,
-                "offset": 50,
-                "memory_kind": "decision",
-                "status": "accepted",
-                "reality": "to_be",
-                "author_id": "agent-1",
-                "source_ref": "thread-1",
-                "branch_id": "branch-a",
-                "query": "important",
-            },
-        )
-
-    def test_search_agent_memory_suppresses_search_body_if_backend_returns_one(self) -> None:
-        response = {
-            "items": [
-                {
-                    "id": RECORD_ID,
-                    "memory_kind": "worklog",
-                    "title": "Title",
-                    "summary": "Summary",
-                    "body": "must not leak in search",
-                    "status": "draft",
-                    "reality": "hypothesis",
-                }
-            ],
-            "total": 1,
-            "first": 0,
-            "offset": 100,
-        }
-
-        with patch.object(api_resources, "_request_json", return_value=response):
-            result = api_resources.search_agent_memory(REALM_ID, "template", TARGET_ID)
-
-        self.assertIn("status: draft", result)
-        self.assertIn("reality: hypothesis", result)
-        self.assertIn('"body": null', result)
-        self.assertNotIn("must not leak in search", result)
-
-    def test_get_agent_memory_record_reads_full_body_from_dedicated_endpoint(self) -> None:
-        captured: dict[str, object] = {}
-
-        def fake_request(method: str, url: str, *, timeout=30, **kwargs):
-            captured["method"] = method
-            captured["url"] = url
-            captured["timeout"] = timeout
-            captured["kwargs"] = kwargs
-            return {
-                "id": RECORD_ID,
-                "schema_version": "1",
-                "realm_id": REALM_ID,
-                "memory_kind": "worklog",
-                "title": "Full record",
-                "summary": "Full summary",
-                "body": "full canonical body",
-                "targets": [{"target_kind": "entity", "target_id": TARGET_ID, "role": "primary"}],
-                "reality": "as_is",
-                "status": "accepted",
-            }
-
-        with patch.object(api_resources, "ONTO_API_BASE", "https://onto.example/api/core"), patch.object(
-            api_resources, "_request_json", side_effect=fake_request
-        ):
-            result = api_resources.get_agent_memory_record(REALM_ID, RECORD_ID)
-
-        self.assertEqual(captured["method"], "GET")
-        self.assertEqual(
-            captured["url"],
-            f"https://onto.example/api/core/realm/{REALM_ID}/agent-memory/{RECORD_ID}",
-        )
-        self.assertNotIn("json_payload", captured["kwargs"])
-        self.assertIn("full canonical body", result)
-        self.assertIn('"body": "full canonical body"', result)
-
-    def test_rejects_invalid_inputs_before_backend_call(self) -> None:
-        cases = [
-            (api_resources.search_agent_memory, {"realm_id": "", "target_kind": "entity", "target_id": TARGET_ID}),
-            (api_resources.search_agent_memory, {"realm_id": REALM_ID, "target_kind": "", "target_id": TARGET_ID}),
-            (api_resources.search_agent_memory, {"realm_id": REALM_ID, "target_kind": "chat", "target_id": TARGET_ID}),
-            (api_resources.search_agent_memory, {"realm_id": REALM_ID, "target_kind": "entity", "target_id": ""}),
-            (api_resources.search_agent_memory, {"realm_id": REALM_ID, "target_kind": "entity", "target_id": "bad"}),
-            (
-                api_resources.search_agent_memory,
-                {"realm_id": REALM_ID, "target_kind": "entity", "target_id": TARGET_ID, "first": -1},
-            ),
-            (
-                api_resources.search_agent_memory,
-                {"realm_id": REALM_ID, "target_kind": "entity", "target_id": TARGET_ID, "offset": 0},
-            ),
-            (api_resources.get_agent_memory_record, {"realm_id": "", "record_id": RECORD_ID}),
-            (api_resources.get_agent_memory_record, {"realm_id": REALM_ID, "record_id": ""}),
-            (api_resources.get_agent_memory_record, {"realm_id": REALM_ID, "record_id": "bad"}),
-        ]
-
-        for fn, kwargs in cases:
-            with self.subTest(fn=fn.__name__, kwargs=kwargs), patch.object(api_resources, "_request_json") as request_json:
-                result = fn(**kwargs)
-
-                request_json.assert_not_called()
-                self.assertTrue("required" in result or "must" in result)
-
-    def test_search_agent_memory_has_no_include_body_parameter(self) -> None:
-        signature = inspect.signature(api_resources.search_agent_memory)
-
-        self.assertNotIn("include_body", signature.parameters)
+@pytest.mark.parametrize("paging", [{}, {"first": 2, "offset": 2}])
+def test_read_returns_the_full_ordered_page(paging):
+    page = {"first": 0, "offset": 100, **paging, "total": 3, "items": [
+        {"id": OTHER, "body": "First", "source_context": {"a": 1}},
+        {"id": RECORD, "body": "Second", "author_id": "core-user"},
+    ]}
+    with patch.object(api_resources, "_request_json", return_value=page) as request:
+        result = api_resources.read_object_agent_memory(REALM, ENTITY, **paging)
+    request.assert_called_once_with("GET", f"{BASE}/entity/{ENTITY}/agent-memory",
+                                    query_params={"first": 0, "offset": 100, **paging})
+    assert result == page
 
 
-if __name__ == "__main__":
-    unittest.main()
+@pytest.mark.parametrize("explicit, expected", [
+    (None, [{"target_kind": "entity", "target_id": ENTITY, "role": "primary"}]),
+    ([{"target_kind": "entity", "target_id": ENTITY.upper(), "role": "related"}],
+     [{"target_kind": "entity", "target_id": ENTITY.upper(), "role": "related"}]),
+    ([{"target_kind": "realm", "target_id": REALM, "role": "primary"}],
+     [{"target_kind": "realm", "target_id": REALM, "role": "primary"},
+      {"target_kind": "entity", "target_id": ENTITY, "role": "primary"}]),
+])
+def test_append_keeps_targets_and_returns_core_record(explicit, expected):
+    optional = {"branch_id": "branch", "expires_at": "2027-01-01T00:00:00Z",
+                "supersedes": [OTHER], "refs": ["ref"], "tags": ["tag"]}
+    response = {"id": RECORD, "author_id": "core-user", **FIELDS, "targets": expected}
+    with patch.object(api_resources, "_request_json", return_value=response) as request:
+        result = api_resources.append_object_agent_memory(REALM, ENTITY, **FIELDS, targets=explicit, **optional)
+    request.assert_called_once_with("POST", f"{BASE}/agent-memory",
+                                    json_payload={**FIELDS, **optional, "targets": expected})
+    assert result == response
+
+
+@pytest.mark.parametrize("status", ["accepted", "rejected"])
+def test_status_passes_through_requested_transition(status):
+    updated = {"id": RECORD, **FIELDS, "status": status}
+    with patch.object(api_resources, "_request_json", return_value=updated) as request:
+        result = api_resources.change_agent_memory_record_status(REALM, RECORD, status)
+    request.assert_called_once_with("POST", f"{BASE}/agent-memory/{RECORD}/status",
+                                    json_payload={"status": status})
+    assert result == updated
+
+
+def test_status_conflict_uses_bounded_public_error():
+    response = Response()
+    response.status_code = 409
+    response.reason = "Conflict"
+    response._content = b'{"code":"UNKNOWN_AGENT_PRINCIPAL","message":"private diagnostic"}'
+    with patch.object(api_resources, "_request_with_canonical_auth", return_value=response) as request:
+        result = api_resources.change_agent_memory_record_status(REALM, RECORD, "proposed")
+    assert request.call_count == 1
+    assert result == "Onto API error 409."
+
+
+def test_supersede_uses_one_call_with_path_predecessor_and_preserves_links():
+    successor = {**FIELDS, "status": "accepted",
+                 "targets": [{"target_kind": "entity", "target_id": ENTITY, "role": "evidence"}],
+                 "supersedes": [OTHER, OTHER]}
+    created = {**successor, "id": OTHER, "author_id": "core-user", "supersedes": [RECORD, OTHER]}
+    with patch.object(api_resources, "_request_json", return_value=created) as request:
+        assert api_resources.supersede_agent_memory_record(REALM, RECORD, **successor) == created
+    request.assert_called_once_with("POST", f"{BASE}/agent-memory/{RECORD}/supersede", json_payload=successor)
+
+
+def test_invalid_uuids_do_not_reach_core(monkeypatch):
+    request = Mock(side_effect=AssertionError("invalid scope reached Core"))
+    monkeypatch.setattr(api_resources, "_request_json", request)
+    assert "UUID" in api_resources.read_object_agent_memory(REALM, "bad")
+    assert "UUID" in api_resources.append_object_agent_memory("bad", ENTITY, **FIELDS)
+    assert "UUID" in api_resources.change_agent_memory_record_status(REALM, "bad", "accepted")
+    request.assert_not_called()

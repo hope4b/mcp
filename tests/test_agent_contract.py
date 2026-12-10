@@ -711,7 +711,7 @@ class AgentContractTests(unittest.TestCase):
             contract["contract_version"],
             "2026-10-29.relation-batch",
         )
-        self.assertEqual(len(contract["tool_contract"]), 70)
+        self.assertEqual(len(contract["tool_contract"]), 72)
         self.assertIn(
             "Constitution, charter, or registry",
             contract["tool_contract"][
@@ -1081,7 +1081,7 @@ class AgentContractTests(unittest.TestCase):
         self.assertIn("get_memory_artifact", _next_tools(response))
         self.assertNotIn("search_agent_memory", _next_tools(response))
         self.assertNotIn("get_agent_memory_record", _next_tools(response))
-        self.assertIn("search_agent_memory", " ".join(response["safety_notes"]))
+        self.assertIn("read_object_agent_memory", " ".join(response["safety_notes"]))
 
     def test_memory_artifact_path_read_prefers_accepted_path_lookup(self) -> None:
         response = api_resources.how_to_use_onto_mcp(
@@ -1136,6 +1136,74 @@ class AgentContractTests(unittest.TestCase):
         self.assertEqual(create_call["params"]["targets"][0]["target_id"], "779d76ca-c037-45af-8d6b-d919f2eecbc5")
         self.assertNotIn("supersedes_artifact_id", create_call["params"])
         self.assertNotIn("clarifying_question", response)
+
+    def test_versioned_document_guidance_preserves_explicit_targets_and_draft_gate(self) -> None:
+        object_id = "779d76ca-c037-45af-8d6b-d919f2eecbc5"
+        question = (
+            f"Create a versioned realm document. realm_id={REALM_ID}; node_id={object_id}; "
+            "artifact_path=qa/import/rules; artifact_kind=decision; write_mode=replace; "
+            "body=Import rules; summary=Import specification; source_ref=import-check;"
+        )
+        scalar = f" target_kind=realm; target_id={REALM_ID};"
+        realm_target = {"target_kind": "realm", "target_id": REALM_ID, "role": "primary"}
+        object_target = {"target_kind": "entity", "target_id": object_id}
+        cases = (
+            (scalar, [realm_target]),
+            ("", [object_target]),
+            (scalar + f" targets={json.dumps([object_target, realm_target])};", [object_target, realm_target]),
+        )
+        for binding, expected in cases:
+            with self.subTest(binding=binding):
+                response = build_how_to_response(question + binding + " Owner approved.", "write_intent")
+                self.assertEqual(_next_tools(response), ["create_memory_artifact_draft", "get_memory_artifact"])
+                self.assertEqual(response["next_calls"][0]["params"]["targets"], expected)
+                self.assertNotIn("clarifying_question", response)
+
+        for value in ("null", "[]", "{", '"not an array"'):
+            with self.subTest(invalid_targets=value):
+                response = build_how_to_response(
+                    question + scalar + f" targets={value}; Owner approved.", "write_intent",
+                )
+                self.assertEqual(_next_tools(response), [])
+                self.assertIn("targets", response["clarifying_question"])
+
+        self.assertEqual(_next_tools(build_how_to_response(question + scalar, "write_intent")), [])
+        self.assertEqual(_next_tools(build_how_to_response(question + scalar + " Owner approved.", "read_only")), [])
+
+    def test_versioned_document_guidance_requests_compatible_draft_metadata(self) -> None:
+        question = (
+            f"Create a versioned realm document. realm_id={REALM_ID}; "
+            f"target_kind=realm; target_id={REALM_ID}; artifact_path=qa/import/rules; "
+            "artifact_kind=decision; write_mode=append; "
+            "body=Import rules; summary=Import specification; source_ref=import-check; Owner approved."
+        )
+        for candidate in (question, question.replace("write_mode=append", "write_mode=merge")):
+            with self.subTest(question=candidate):
+                response = build_how_to_response(candidate, "write_intent")
+                self.assertEqual(_next_tools(response), [])
+                self.assertIn("write_mode — режим replace", response["clarifying_question"])
+                self.assertNotIn('"write_mode":', response["answer"])
+
+        invalid_kind = build_how_to_response(question.replace("artifact_kind=decision", "artifact_kind=example"),
+                                             "write_intent")
+        self.assertEqual(_next_tools(invalid_kind), [])
+        self.assertIn("artifact_kind — поддерживаемый вид документа для режима append",
+                      invalid_kind["clarifying_question"])
+
+        corrected = build_how_to_response(question.replace("write_mode=append", "write_mode=replace"), "write_intent")
+        self.assertEqual(_next_tools(corrected), ["create_memory_artifact_draft", "get_memory_artifact"])
+        self.assertEqual(corrected["next_calls"][0]["params"]["write_mode"], "replace")
+
+    def test_memory_route_declines_incompatible_draft_kind_and_mode(self) -> None:
+        response = build_how_to_response(
+            f"Route: memory. Create a MemoryArtifact draft. realm_id={REALM_ID}; "
+            f"target_kind=realm; target_id={REALM_ID}; artifact_path=qa/import/rules; "
+            "artifact_kind=decision; write_mode=append; "
+            "body=Import rules; summary=Import specification; source_ref=import-check; Owner approved.",
+            "write_intent",
+        )
+        self.assertNotIn("create_memory_artifact_draft", _next_tools(response))
+        self.assertIn("compatible artifact_kind and write_mode", response["clarifying_question"])
 
     def test_reviewable_successor_carries_predecessor_through_create_then_review_lifecycle(self) -> None:
         predecessor_id = "123e4567-e89b-12d3-a456-426614174001"
@@ -1401,8 +1469,8 @@ class AgentContractTests(unittest.TestCase):
         ]
 
         self.assertEqual(contract["contract_version"], "2026-10-29.relation-batch")
-        self.assertEqual(len(contract["tool_contract"]), 70)
-        self.assertEqual(len(registered), 70)
+        self.assertEqual(len(contract["tool_contract"]), 72)
+        self.assertEqual(len(registered), 72)
         self.assertEqual(registered.count("get_entity"), 1)
         self.assertEqual(family_occurrences, ["object_discovery"])
         self.assertEqual(get_entity_contract["family"], "object_discovery")
@@ -1471,7 +1539,7 @@ class AgentContractTests(unittest.TestCase):
         count = re.search(r"contract-tool-count: ([0-9]+) -->", guide)
 
         self.assertEqual(version.group(1), contract["contract_version"])
-        self.assertEqual(int(count.group(1)), 70)
+        self.assertEqual(int(count.group(1)), 72)
         for marker in (
             "Entity provenance",
             "exactly one read-only `get_entity(..., provenance=true)` call",
