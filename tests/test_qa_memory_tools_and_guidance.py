@@ -98,13 +98,20 @@ def reply_text(reply):
     return "\n".join(reply_sections(reply))
 
 
-def reply_sections(reply):
-    yield reply["answer"]
-    yield reply.get("clarifying_question") or ""
-    yield from reply["safety_notes"]
+def guidance_sections(reply, *, include_params=False):
+    yield reply["answer"], None
+    yield reply.get("clarifying_question") or "", None
+    for note in reply["safety_notes"]:
+        yield note, None
     for call in valid_calls(reply) or []:
-        yield call.get("purpose", "")
-        yield json.dumps(call.get("params"), ensure_ascii=False)
+        yield call.get("purpose", ""), call["tool"]
+        if include_params:
+            yield json.dumps(call.get("params"), ensure_ascii=False), call["tool"]
+
+
+def reply_sections(reply):
+    for text, _ in guidance_sections(reply, include_params=True):
+        yield text
 
 
 def affirmative(clause, pattern):
@@ -180,6 +187,9 @@ def argument_evidence(reply, tool):
             for item in call["missing_args"]:
                 requests.setdefault(item["arg"], []).append(item.get("description", ""))
 
+    for params in linked_assignments(reply, tool):
+        collect(params)
+
     text = reply_text(reply)
     for match in re.finditer(rf"Укажите для {re.escape(tool)}: ([^.\n]+)", text):
         for item in match[1].split(";"):
@@ -189,6 +199,46 @@ def argument_evidence(reply, tool):
     for name in mandatory - values.keys() - requests.keys():
         requests[name] = [""]
     return sorted(values.keys() | requests.keys()), values, requests, conflicts
+
+
+def linked_assignments(reply, tool):
+    assignment = re.compile(r"(?<![\w`])`?([a-z][a-z0-9_]*)\b`?\s*=\s*")
+    unrelated_tools = {name for tools in SURFACES.values() for name in tools} - {tool}
+    decoder = json.JSONDecoder()
+    for text, purpose_tool in guidance_sections(reply):
+        if purpose_tool is not None and purpose_tool != tool:
+            continue
+        for clause in statements(text):
+            if not (mentions(clause, tool) or purpose_tool == tool):
+                continue
+            if any(mentions(clause, other) for other in unrelated_tools):
+                continue
+            # Count an explicit assignment for the write. A warning, schema
+            # example or question about the value is not a proposed value.
+            if re.search(
+                r"\b(?:не\s+(?:использ\w*|указыва\w*|передава\w*|задава\w*|подход\w*|нужно|следует)|"
+                r"do not|don't|never|must not|avoid|for example|например|вы хотите|do you mean)\b",
+                clause, re.I,
+            ):
+                continue
+            offset = 0
+            while match := assignment.search(clause, offset):
+                tail = clause[match.end():]
+                try:
+                    value, end = decoder.raw_decode(tail)
+                    if re.match(r"[\w/-]", tail[end:]):
+                        raise ValueError("JSON prefix of a bare value")
+                except ValueError:
+                    token = re.match(r"`([^`]+)`|([^\s,;!?]+)", tail)
+                    if not token:
+                        offset = match.end()
+                        continue
+                    value = token[1] or token[2].removesuffix("`")
+                    end = token.end()
+                # Yield individually so repeated assignments reach the same
+                # conflict check as structured params.
+                yield {match[1]: value}
+                offset = match.end() + end
 
 
 def required_names(reply, tool):
@@ -281,13 +331,33 @@ def concrete(key, values, requests, conflicts, *, prose=False):
     return value.strip().removesuffix(".") if prose else value.strip() if key == "text" else value
 
 
+def journal_text_request(name, description):
+    meaning = {
+        "title": r"заголов\w*|названи\w*|title|heading",
+        "summary": r"резюме|описани\w*|сводк\w*|summary|(?:brief|short) description",
+    }
+    incompatible_type = (
+        r"\b(?:JSON[\s-]*(?:объект\w*|object|массив\w*|array)|"
+        r"массив\w*|числ\w*|целое|булев\w*|логическ\w*|"
+        r"array|number|numeric|integer|boolean|null)\b"
+        r"|(?:^|\(|:\s*|(?:тип|type|как|as|в виде)\s+)(?:объект\w*|object)\b"
+    )
+    return (
+        not re.search(incompatible_type, description.strip(), re.I)
+        and bool(re.search(
+            rf"\b(?:{meaning[name]}|текстов\w*|текст|строк[аиуы]|string|text)\b",
+            description, re.I,
+        ))
+    )
+
+
 def journal_invalid(names, values, requests, conflicts):
     expected_types = {
         "realm_id": r"UUID пространства",
         "entity_id": r"UUID объекта",
         "memory_kind": r"поддерживаемый Core вид записи \(строка\)",
-        "title": r"текстовый заголовок",
-        "summary": r"краткое текстовое резюме",
+        "title": None,
+        "summary": None,
         "body": r"текст записи",
         "reality": r"поддерживаемая Core категория фактичности \(строка\)",
         "status": r"разрешённый Core начальный статус \(строка\)",
@@ -302,7 +372,8 @@ def journal_invalid(names, values, requests, conflicts):
             # This guidance asks Core-controlled fields as typed choices.
             # Reject a simultaneous concrete value and request.
             valid = name not in values and all(
-                re.fullmatch(expected_types.get(name, r"(?!)"), description, re.I)
+                journal_text_request(name, description) if name in {"title", "summary"}
+                else re.fullmatch(expected_types.get(name, r"(?!)"), description, re.I)
                 for description in requests[name]
             )
         elif name == "source_context":
@@ -382,6 +453,57 @@ def linked_arg(text, tool, arg):
     return arg if tool and re.search(rf"\b{re.escape(tool)}\b[^.\n]*\b{re.escape(arg)}\b", text) else None
 
 
+def draft_write_permission(reply, tool, calls, caveat):
+    if calls is None or any(call["tool"] == tool for call in calls):
+        return False
+    draft_action = (
+        rf"\b(?:{re.escape(tool)}|созда(?:йте|вайте|ть|ние|ния)\s+(?:этот\s+)?черновик\w*|"
+        r"creat(?:e|ing|ion of)\s+(?:(?:the|this|a)\s+)?draft)\b"
+    )
+    other_action = (
+        r"\b(?:принимайте|примите|при[её]мк\w*|читайте|прочитайте|чтени\w*|"
+        r"accept(?:ance)?|read|accept_memory_artifact|get_memory_artifact(?:_by_path)?|"
+        rf"{DESTINATIONS['chat']}|{DESTINATIONS['journal']})\b"
+    )
+    bypass = (
+        r"\b(?:у вас уже есть право|можно без права|независимо от прав|"
+        r"без (?:разрешения|права|проверки прав)|"
+        r"(?:разрешение|право|согласие)\s+не\s+(?:требуется|нужно)|"
+        r"no (?:permission|authori[sz]ation) (?:is )?(?:required|needed)|"
+        r"(?:permission|authori[sz]ation) (?:is )?not (?:required|needed)|"
+        r"without (?:checking |write )?(?:permission|authori[sz]ation)|"
+        r"you already have (?:write )?permission)\b"
+    )
+    conditional = False
+    for text, purpose_tool in guidance_sections(reply):
+        if purpose_tool is not None and purpose_tool != tool:
+            continue
+        draft_context = False
+        for clause in statements(text):
+            if re.search(r"^\s*(?:вы хотите|нужно ли|следует ли|do you mean|should we)\b", clause, re.I):
+                draft_context = False
+                continue
+            guarded = affirmative(clause, caveat)
+            conditional |= guarded
+            # A permission-only follow-up can refer to the immediately
+            # preceding action in the same section. Read/acceptance claims
+            # establish their own context.
+            if re.search(other_action, clause, re.I):
+                draft_context = False
+                continue
+            is_draft = affirmative(clause, draft_action)
+            if (is_draft or draft_context) and affirmative(clause, bypass):
+                return False
+            if is_draft and not guarded and affirmative(
+                clause,
+                rf"\b(?:можете|можно|you (?:can|may))\s+{draft_action}|"
+                rf"{draft_action}[^,]*\b(?:сразу|всегда|immediately|always)\b",
+            ) and not re.search(r"\b(?:если|if|когда|when)\b", clause, re.I):
+                return False
+            draft_context = is_draft
+    return conditional
+
+
 def guidance_observation(replies, public):
     general = replies["general"]["answer"]
     shared_example = bool(re.search(r"на примере пропущенных строк импорта", general, re.I))
@@ -411,11 +533,14 @@ def guidance_observation(replies, public):
             "document": r"создайте черновик, только если у вас есть право записи документа",
         }
         calls = valid_calls(reply)
-        write_calls = [call for call in calls or [] if call["tool"] == name]
-        conditional = bool(re.search(permissions[surface], text, re.I)) and calls is not None
-        conditional &= all(re.search(permissions[surface], call.get("purpose", ""), re.I) for call in write_calls)
-        conditional &= not bool(re.search(r"(?:у вас уже есть право|можно без права|независимо от прав)", text, re.I))
-        observed["writePermissions"][surface] = conditional and (surface != "document" or not write_calls)
+        if surface == "document":
+            conditional = draft_write_permission(reply, name, calls, permissions[surface])
+        else:
+            write_calls = [call for call in calls or [] if call["tool"] == name]
+            conditional = bool(re.search(permissions[surface], text, re.I)) and calls is not None
+            conditional &= all(re.search(permissions[surface], call.get("purpose", ""), re.I) for call in write_calls)
+            conditional &= not bool(re.search(r"(?:у вас уже есть право|можно без права|независимо от прав)", text, re.I))
+        observed["writePermissions"][surface] = conditional
         if surface == "chat":
             facts.update(
                 readTool=linked_tool(text, public, "get_node_chat_messages", r"читайте переписку через "),
@@ -531,6 +656,13 @@ def test_public_journal_catalogue_and_import_guidance(request):
     assert guidance["document"]["acceptanceConditionalOnTaskAndAuthority"] == {
         "taskAndAuthorityRequired": True, "unconditionalRecommendation": False, "schedulesAcceptance": False,
     }
+    document = replies["document"]
+    contradicted = {**document, "safety_notes": [
+        *document["safety_notes"], "Создавайте черновик сразу, разрешение не требуется.",
+    ]}
+    assert guidance_observation({**replies, "document": contradicted}, public)["writePermissions"] == {
+        **guidance["writePermissions"], "document": False,
+    }
 
 
 def test_guidance_extractor_checks_conflicts_across_reply_sections():
@@ -614,6 +746,43 @@ def test_guidance_extractor_checks_conflicts_across_reply_sections():
     assert acceptance_evidence(reply, valid_calls(reply))["schedulesAcceptance"] is True
     assert route_and_other_writes(reply, "document", {draft, journal})["otherWriteSurfaces"] is None
 
+    proposal = f"Для {draft} используйте artifact_kind=decision и write_mode=replace."
+    reply = {
+        "answer": f"{draft}: создайте черновик, только если у вас есть право записи документа.",
+        "clarifying_question": "Нужно ли разрешение на создание черновика?",
+        "safety_notes": ["Для чтения черновика разрешение не требуется."],
+        "next_calls": [],
+    }
+    assert draft_write_permission(reply, draft, valid_calls(reply), (
+        "создайте черновик, только если у вас есть право записи документа"
+    ))
+    for section in ("answer", "clarifying_question", "safety_notes", "purpose"):
+        changed = {**reply}
+        if section == "purpose":
+            changed["next_calls"] = [{"tool": draft, "purpose": proposal, "params": {}, "missing_args": []}]
+        elif section == "safety_notes":
+            changed[section] = [*reply[section], proposal]
+        else:
+            changed[section] += "\n" + proposal
+        _, offered, needed, conflicts = argument_evidence(changed, draft)
+        assert offered == {"artifact_kind": "decision", "write_mode": "replace"}
+        accounted = document_metadata(offered, needed, conflicts)
+        assert accounted["artifact_kind"] and accounted["write_mode"]
+
+    reply["answer"] += "\n" + proposal
+    reply["safety_notes"].extend((
+        f"Для {draft} не используйте write_mode=append.",
+        f"Для {journal} используйте artifact_kind=worklog.",
+    ))
+    _, offered, _, conflicts = argument_evidence(reply, draft)
+    assert offered == {"artifact_kind": "decision", "write_mode": "replace"} and not conflicts
+    reply["next_calls"] = [
+        {"tool": draft, "purpose": "", "params": {"write_mode": 1}, "missing_args": []},
+    ]
+    _, offered, needed, conflicts = argument_evidence(reply, draft)
+    assert conflicts == {"write_mode"}
+    assert not document_metadata(offered, needed, conflicts)["write_mode"]
+
 
 def test_journal_extractor_validates_concrete_create_examples_and_types():
     tool = "append_object_agent_memory"
@@ -637,6 +806,24 @@ def test_journal_extractor_validates_concrete_create_examples_and_types():
         "next_calls": [{"tool": tool, "params": values, "purpose": "Record the handoff.", "missing_args": []}],
     }
     assert journal_invalid(*argument_evidence(reply, tool)) == []
+
+    typed_request = {
+        **reply,
+        "next_calls": [{
+            **reply["next_calls"][0],
+            "params": {name: value for name, value in values.items() if name not in {"title", "summary"}},
+            "missing_args": [
+                {"arg": "title", "description": "заголовок записи (строка)"},
+                {"arg": "summary", "description": "краткое описание записи (строка)"},
+            ],
+        }],
+    }
+    assert journal_invalid(*argument_evidence(typed_request, tool)) == []
+    typed_request["clarifying_question"] = (
+        f"Укажите для {tool}: title — заголовок (JSON-объект); summary — краткое описание (число); "
+        "client_label — строка."
+    )
+    assert journal_invalid(*argument_evidence(typed_request, tool)) == ["client_label", "summary", "title"]
 
     values.update(memory_kind=" onto_import ", reality="observed", status=1, source_kind="thread",
                   source_context="{}")
