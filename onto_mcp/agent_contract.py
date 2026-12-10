@@ -128,6 +128,10 @@ def build_how_to_response(question: str = "", safety_mode: str = "read_only") ->
     ):
         return _relation_batch_contract_response(contract, effective_safety_mode)
 
+    import_guidance = _object_memory_guidance(contract, normalized_question, effective_safety_mode)
+    if import_guidance is not None:
+        return import_guidance
+
     matched_task_classes = _match_task_classes(contract, normalized_question)
     if not matched_task_classes:
         return _unclear_response(contract, normalized_question, effective_safety_mode)
@@ -1660,13 +1664,201 @@ def _bug_comment(question: str) -> str:
     return _named_input_value(question, "comment") or _named_input_value(question, "description")
 
 
+_CHAT_SURFACE = re.compile(r"чат[а-я]* объекта|object chat", re.IGNORECASE)
+_JOURNAL_SURFACE = re.compile(r"журнал[а-я]* объекта|object journal|\bappend_object_agent_memory\b", re.IGNORECASE)
+_DOCUMENT_SURFACE = re.compile(r"правила.*спецификаци|документ[а-я]* пространства|versioned (?:realm )?document", re.IGNORECASE)
+_IMPORT_ROWS = re.compile(r"пропущенн[а-я]* строк[а-я]* импорт|skipped import rows", re.IGNORECASE)
+_DRAFT_FIELDS = {
+    "artifact_kind": "поддерживаемый вид документа, совместимый с write_mode",
+    "write_mode": "режим append или replace, совместимый с artifact_kind",
+    "summary": "краткое текстовое описание документа",
+    "source_ref": "текстовая ссылка на источник документа",
+    "artifact_path": "точный путь документа",
+    "body": "текст документа",
+    "realm_id": "UUID пространства",
+    "targets": "непустой JSON-массив целей документа",
+}
+_JOURNAL_FIELDS = {
+    "realm_id": "UUID пространства",
+    "entity_id": "UUID объекта",
+    "memory_kind": "поддерживаемый Core вид записи (строка)",
+    "title": "текстовый заголовок",
+    "summary": "краткое текстовое резюме",
+    "body": "текст записи",
+    "reality": "поддерживаемая Core категория фактичности (строка)",
+    "status": "разрешённый Core начальный статус (строка)",
+    "author_kind": "поддерживаемый Core вид автора (строка)",
+    "source_kind": "поддерживаемый Core вид источника (строка)",
+    "source_ref": "текстовая ссылка на источник",
+    "source_context": "JSON-объект с контекстом источника, допустим {}",
+}
+
+
+def _object_memory_guidance(
+    contract: dict[str, Any], question: str, mode: str
+) -> dict[str, Any] | None:
+    chat = bool(_CHAT_SURFACE.search(question))
+    journal = bool(_JOURNAL_SURFACE.search(question))
+    document = bool(_DOCUMENT_SURFACE.search(question))
+    if chat and journal and document and _IMPORT_ROWS.search(question):
+        return {
+            "answer": (
+                "На примере пропущенных строк импорта:\n"
+                "- В чате объекта спросите команду, какие строки импорта пропущены.\n"
+                "- В общем журнале объекта оставьте результат проверки этих строк для следующей смены.\n"
+                "- В версионируемом документе пространства храните правила обработки этих строк."
+            ),
+            "next_calls": [],
+            "avoid_tools": _all_mutating_tool_names(contract),
+            "safety_notes": [],
+        }
+
+    # Leave general memory reads and the established lifecycle routes to their own handlers.
+    if sum((chat, journal, document)) != 1:
+        return None
+    if not re.match(
+        r"\s*(?:спроси|оставь|запиши|оформи|напиши|(?:please )?(?:ask|leave|post|record|append|write|draft|create))\b",
+        question,
+        re.IGNORECASE,
+    ):
+        return None
+
+    realm_id = _named_input_value(question, "realm_id")
+    object_ids = set()
+    for name in ("entity_id", "node_id", "object_id"):
+        present, value = _named_scalar_assignment(question, name)
+        if present:
+            object_ids.add(value.lower())
+    entity_id = next(iter(object_ids)) if len(object_ids) == 1 else ""
+    if not _REALM_UUID_RE.fullmatch(entity_id):
+        entity_id = ""
+    params: dict[str, Any] = {"realm_id": realm_id}
+    calls: list[dict[str, Any]] = []
+    if chat:
+        tool = "create_node_chat_message"
+        params.update(node_id=entity_id, text=_named_input_value(question, "text") or
+                      _guidance_match(question, r"(?:чат[а-я]* объекта|object chat)[^:\n]*:\s*([^\n?]+\?)"))
+        fields = {"realm_id": "UUID пространства", "node_id": "UUID объекта", "text": "текст сообщения"}
+        permission = "отправьте сообщение, только если у вас есть право записи в чат объекта"
+        readback = "Результат — сообщение в чате объекта. Читайте переписку через get_node_chat_messages."
+    elif journal:
+        tool = "append_object_agent_memory"
+        params.update({key: _named_input_value(question, key) for key in _JOURNAL_FIELDS
+                       if key not in {"realm_id", "entity_id", "source_context"}})
+        session = _guidance_match(question, r"(?:сессия|session)\s+([\w-]+)")
+        params.update(
+            entity_id=entity_id,
+            body=params["body"] or _guidance_match(question, r"(?:журнал[а-я]* объекта|object journal)[^:\n]*:\s*([^.;\n]+)"),
+            source_ref=params["source_ref"] or session,
+            source_kind=params["source_kind"] or ("session" if session else ""),
+        )
+        context = _guidance_json_value(question, "source_context")
+        if isinstance(context, dict):
+            params["source_context"] = context
+        fields = _JOURNAL_FIELDS
+        permission = "добавьте запись, только если у вас есть право записи в общий журнал объекта"
+        readback = (
+            "Результат — общая запись журнала объекта. Читайте её через read_object_agent_memory или в Thinking. "
+            "Для смены статуса используйте change_agent_memory_record_status с record_id. "
+            "Для замещения используйте supersede_agent_memory_record с record_id и явными целями преемника."
+        )
+    else:
+        tool = "create_memory_artifact_draft"
+        params.update({key: _named_input_value(question, key) for key in _DRAFT_FIELDS
+                       if key not in {"realm_id", "targets"}})
+        params["artifact_path"] = params["artifact_path"] or _guidance_match(
+            question, r"(?:по пути|at path)\s+([^\s.;]+)"
+        )
+        params["body"] = params["body"] or _guidance_match(question, r"(?:текст|text)\s*:\s*([^\n]+?)"
+            r"(?=\.\s*(?:Опиши|Describe)\b|[;\n]|$)")
+        targets = _guidance_json_value(question, "targets")
+        if (
+            isinstance(targets, list) and targets
+            and all(isinstance(target, dict)
+                    and target.get("target_kind") in ("realm", "template", "entity", "diagram")
+                    and isinstance(target.get("target_id"), str)
+                    and _REALM_UUID_RE.fullmatch(target["target_id"])
+                    and isinstance(target.get("role", "primary"), str)
+                    for target in targets)
+        ):
+            params["targets"] = targets
+        elif targets is None and entity_id:
+            params["targets"] = [{"target_kind": "entity", "target_id": entity_id}]
+        fields = _DRAFT_FIELDS
+        permission = "создайте черновик, только если у вас есть право записи документа"
+        readback = (
+            "Результат — черновик документа. Читайте рабочий черновик через get_memory_artifact по точному artifact_id. "
+            "get_memory_artifact_by_path по artifact_path возвращает текущую принятую редакцию. "
+            "Принимайте эту редакцию, только если задача требует приёмки и у вас есть полномочие её принять."
+        )
+        # Use the established draft and lifecycle gates for explicitly supplied complete requests.
+        if all(params.get(key) for key in fields) and _memory_create_requested(question):
+            planned = _memory_next_calls(question, mode, contract)
+            if planned and planned[0]["tool"] == tool:
+                calls = planned
+                calls[0]["params"].update(params)
+                calls[0]["purpose"] = permission
+
+    supplied = {key: value for key, value in params.items() if value or key == "source_context"}
+    missing = {key: description for key, description in fields.items() if key not in supplied}
+    if document:
+        if "write_mode" in missing and supplied.get("artifact_kind") in {
+            "worklog", "handoff", "review_log", "decision", "review_protocol", "test_strategy",
+            "operation_matrix", "capability_dossier",
+        }:
+            mode_for_kind = "append" if supplied["artifact_kind"] in {"worklog", "handoff", "review_log"} else "replace"
+            missing["write_mode"] = f"режим {mode_for_kind}, совместимый с artifact_kind"
+        if "artifact_kind" in missing and supplied.get("write_mode") in {"append", "replace"}:
+            missing["artifact_kind"] = f"поддерживаемый вид документа для режима {supplied['write_mode']}"
+    if (chat or journal) and not missing and "write" in contract["safety_modes"][mode]["allows"]:
+        calls = [_next_call(1, tool, permission, params=supplied)]
+
+    answer = (
+        f"{tool}: {permission}. {readback}\n"
+        f"Предлагаемые аргументы {tool}:\n"
+        + json.dumps(supplied, ensure_ascii=False, indent=2)
+    )
+    if document:
+        answer += (
+            "\nДля самостоятельного документа передайте одну цель realm с UUID пространства. "
+            "Для связи с объектами передайте по цели entity с UUID каждого объекта в одном массиве targets. "
+            "Если role опущена, используется primary."
+        )
+    response = {
+        "answer": answer,
+        "next_calls": calls,
+        "avoid_tools": [name for name in _all_mutating_tool_names(contract)
+                        if name not in {call["tool"] for call in calls}],
+        "safety_notes": [f"Effective safety mode is {mode}."],
+    }
+    if missing:
+        response["clarifying_question"] = f"Укажите для {tool}: " + "; ".join(
+            f"{key} — {description}" for key, description in missing.items()
+        ) + "."
+    return response
+
+
+def _guidance_json_value(question: str, name: str) -> Any:
+    assignment = re.search(rf"\b{re.escape(name)}\b\s*[:=]\s*", question, re.IGNORECASE)
+    if assignment is not None:
+        try:
+            return json.JSONDecoder().raw_decode(question[assignment.end():])[0]
+        except ValueError:
+            return ""
+    return None
+
+
+def _guidance_match(question: str, pattern: str) -> str:
+    match = re.search(pattern, question, re.IGNORECASE)
+    return match.group(1).strip() if match else ""
+
+
 def _memory_route() -> dict[str, Any]:
     return {
         "name": "memory",
         "next_calls": _memory_next_calls,
         "answer": lambda mode: (
-            "Route MemoryArtifact work through dedicated MemoryArtifact tools, not search_agent_memory or "
-            "get_agent_memory_record. In read_only mode this only searches or reads MemoryArtifacts; owner-approved "
+            "Route MemoryArtifact work through dedicated MemoryArtifact tools. In read_only mode this only searches or reads MemoryArtifacts; owner-approved "
             "write/lifecycle intent can route draft, read-back, submit, and accept calls."
         ),
         "clarifying_question": _memory_clarifying_question,
@@ -1726,8 +1918,7 @@ def _memory_read_next_calls(question: str) -> list[dict[str, Any]]:
         _next_call(
             len(calls) + 1,
             "search_memory_artifacts",
-            "Search accepted MemoryArtifacts compactly through the dedicated artifact API. Do not use "
-            "search_agent_memory for MemoryArtifact reads.",
+            "Search accepted MemoryArtifacts compactly through the dedicated artifact API.",
             params=search_params,
             missing_args=[] if realm_id else [_missing_arg("realm_id", "list_available_realms")],
         )
@@ -1790,7 +1981,7 @@ def _memory_submit_accept_next_calls(question: str, *, start_step: int) -> list[
         _next_call(
             start_step + 1,
             "accept_memory_artifact",
-            "Accept the submitted MemoryArtifact after owner approval.",
+            "Accept the submitted MemoryArtifact only when the task requires acceptance and you are authorized to accept it.",
             params={"realm_id": realm_id},
             missing_args=[_missing_arg("artifact_id", "create_memory_artifact_draft")],
         ),
@@ -2063,7 +2254,7 @@ def _route_safety_notes(
         notes.append("delete_template requires exact realm_id and template_id plus explicit operator confirmation.")
     if route_name == "memory":
         notes.append("MemoryArtifact reads must use search_memory_artifacts, get_memory_artifact_by_path, or get_memory_artifact.")
-        notes.append("search_agent_memory and get_agent_memory_record are for canonical agent-memory records, not MemoryArtifacts.")
+        notes.append("Use read_object_agent_memory for the object journal.")
         notes.append("Accepted artifacts are visible through search_memory_artifacts or get_memory_artifact_by_path; drafts are read by artifact_id.")
         notes.append("For object/node-scoped MemoryArtifact searches, use target_kind=entity with the object id as target_id.")
         notes.append(

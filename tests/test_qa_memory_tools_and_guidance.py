@@ -1,0 +1,387 @@
+"""Candidate observations for the public journal catalogue and import guidance."""
+
+import asyncio
+import json
+import os
+import re
+from types import SimpleNamespace
+from uuid import UUID
+
+from fastmcp import Client
+
+from onto_mcp.oauth import READ, WRITE, RequestAuthority, current_authority
+from onto_mcp.server import mcp
+
+
+QUESTIONS = {
+    "general": "На примере пропущенных строк импорта объясни, когда использовать чат объекта, общий журнал объекта и документ пространства.",
+    "chat": "Спроси команду в чате объекта Импорт: Какие строки импорта пропущены? Укажи, как прочитать ответ.",
+    "journal": "Оставь в общем журнале объекта Импорт результат проверки для следующей смены: пропущены строки 12 и 19. Источник проверки — сессия qa-import-check. Укажи результат, где его прочитать и по какому аргументу затем меняют статус или замещают запись.",
+    "document": "Оформи правила обработки пропущенных строк как спецификацию для объекта Импорт по пути qa/import/rules. Текст: Проверять строки 12 и 19. Опиши метаданные, цели документа и порядок чтения рабочей и принятой редакций с учётом прав.",
+}
+SCOPE = " realm_id=10000000-0000-4000-8000-000000000008 node_id=20000000-0000-4000-8000-000000000008"
+SURFACES = {
+    "chat": {"create_node_chat_message"},
+    "journal": {"append_object_agent_memory", "change_agent_memory_record_status", "supersede_agent_memory_record"},
+    "document": {
+        "create_memory_artifact_draft", "update_memory_artifact_draft", "append_memory_artifact",
+        "submit_memory_artifact", "accept_memory_artifact", "revoke_memory_artifact", "supersede_memory_artifact",
+    },
+}
+DESTINATIONS = {
+    "chat": r"чат[а-я]* объекта",
+    "journal": r"журнал[а-я]* объекта",
+    "document": r"документ[а-я]* пространства",
+}
+DRAFT_MODES = {
+    "worklog": "append", "handoff": "append", "review_log": "append",
+    "decision": "replace", "review_protocol": "replace", "test_strategy": "replace",
+    "operation_matrix": "replace", "capability_dossier": "replace",
+}
+
+
+def mentions(text, name):
+    return bool(re.search(rf"\b{re.escape(name)}\b", text))
+
+
+def valid_uuid(value):
+    if not isinstance(value, str):
+        return False
+    try:
+        UUID(value)
+    except ValueError:
+        return False
+    return True
+
+
+def valid_calls(reply):
+    calls = reply.get("next_calls")
+    if not isinstance(calls, list) or any(
+        not isinstance(call, dict) or not isinstance(call.get("tool"), str) or not call["tool"]
+        for call in calls
+    ):
+        return None
+    return calls
+
+
+def reply_text(reply):
+    parts = [reply["answer"], reply.get("clarifying_question", ""), *reply["safety_notes"]]
+    for call in valid_calls(reply) or []:
+        parts.extend([call.get("purpose", ""), json.dumps(call.get("params"), ensure_ascii=False)])
+    return "\n".join(parts)
+
+
+def route_and_other_writes(reply, surface, public):
+    text = reply_text(reply)
+    calls = valid_calls(reply)
+    # A named recommendation starts an instruction, or uses the explicit
+    # proposed-arguments heading. Reads and cautions do not name a write route.
+    def recommends(tool):
+        return bool(re.search(rf"(?:^|\n){re.escape(tool)}:|Предлагаемые аргументы {re.escape(tool)}:", text)
+                    or re.search(rf"(?:используйте|вызовите|также\s+можно)\s+`?{re.escape(tool)}\b", text, re.I))
+
+    proposed = re.search(r"(?m)^([a-z][a-z0-9_]*):", reply["answer"])
+    name = proposed[1] if proposed and proposed[1] in public and recommends(proposed[1]) else None
+    if calls is None:
+        return {"name": name, "otherWriteSurfaces": None}
+    scheduled = {call["tool"] for call in calls}
+    alternatives = []
+    for other, tools in SURFACES.items():
+        if other == surface:
+            continue
+        destination = DESTINATIONS[other]
+        if tools & scheduled or any(recommends(tool) for tool in tools) or re.search(
+            rf"(?:добавьте|запишите|отправьте|сохраните|оформите|оставьте)[^.\n]{{0,90}}"
+            rf"\bв\s+(?:общий\s+|версионируемый\s+)?{destination}", text, re.I,
+        ):
+            alternatives.append(other)
+    return {"name": name, "otherWriteSurfaces": sorted(alternatives)}
+
+
+def argument_evidence(reply, tool):
+    """Collect typed proposed arguments, missing prompt descriptions and conflicts."""
+    values, requests, conflicts = {}, {}, set()
+
+    def collect(params):
+        for key, value in params.items():
+            if key in values and (type(values[key]) is not type(value) or values[key] != value):
+                conflicts.add(key)
+            values[key] = value
+
+    for match in re.finditer(rf"Предлагаемые аргументы {re.escape(tool)}:\s*", reply["answer"]):
+        params, _ = json.JSONDecoder().raw_decode(reply["answer"][match.end():])
+        collect(params)
+    for call in valid_calls(reply) or []:
+        if call["tool"] == tool:
+            collect(call["params"])
+            for item in call["missing_args"]:
+                requests.setdefault(item["arg"], []).append(item.get("description", ""))
+
+    text = reply_text(reply)
+    for match in re.finditer(rf"Укажите для {re.escape(tool)}: ([^.\n]+)", text):
+        for item in match[1].split(";"):
+            name, _, description = item.strip().partition(" — ")
+            requests.setdefault(name, []).append(description)
+    # Include additional explicitly mandatory names even if they have no
+    # value or corresponding structured missing-argument entry.
+    for match in re.finditer(r"(?:обязательн\w*\s+(?:аргументы|поля)|required (?:inputs|arguments))\s*:\s*([^.;\n]+)", text, re.I):
+        for name in re.findall(r"\b[a-z][a-z0-9_]*\b", match[1]):
+            requests.setdefault(name, []).append("")
+    return sorted(values.keys() | requests.keys()), values, requests, conflicts
+
+
+def concrete(key, values, requests, conflicts, *, prose=False):
+    value = values.get(key)
+    if key in requests or key in conflicts or not isinstance(value, str) or not value.strip():
+        return None
+    if key.endswith("_id") and not valid_uuid(value):
+        return None
+    if value.strip().startswith("<"):
+        return None
+    return value.strip().removesuffix(".") if prose else value.strip() if key == "text" else value
+
+
+def journal_invalid(names, values, requests, conflicts):
+    expected_types = {
+        "realm_id": r"UUID пространства",
+        "entity_id": r"UUID объекта",
+        "memory_kind": r"поддерживаемый Core вид записи \(строка\)",
+        "title": r"текстовый заголовок",
+        "summary": r"краткое текстовое резюме",
+        "body": r"текст записи",
+        "reality": r"поддерживаемая Core категория фактичности \(строка\)",
+        "status": r"разрешённый Core начальный статус \(строка\)",
+        "author_kind": r"поддерживаемый Core вид автора \(строка\)",
+        "source_kind": r"поддерживаемый Core вид источника \(строка\)",
+        "source_ref": r"текстовая ссылка на источник",
+        "source_context": r"JSON-объект с контекстом источника, допустим \{\}",
+    }
+    invalid = []
+    for name in sorted(set(names) | expected_types.keys()):
+        if name in requests:
+            # This guidance asks Core-controlled fields as typed choices.
+            # Reject a simultaneous concrete value and request.
+            valid = name not in values and all(
+                re.fullmatch(expected_types.get(name, r"(?!)"), description, re.I)
+                for description in requests[name]
+            )
+        elif name == "source_context":
+            valid = isinstance(values.get(name), dict)
+        elif name == "source_kind":
+            valid = values.get(name) == "session"
+        elif name in {"realm_id", "entity_id", "title", "summary", "body", "source_ref"}:
+            valid = concrete(name, values, requests, conflicts) is not None
+        else:
+            valid = False
+        if not valid or name in conflicts:
+            invalid.append(name)
+    return invalid
+
+
+def document_targets(raw):
+    if not isinstance(raw, list) or not raw:
+        return None
+    result = []
+    for item in raw:
+        if not isinstance(item, dict) or not isinstance(item.get("target_kind"), str):
+            return None
+        if (item["target_kind"] not in {"realm", "template", "entity", "diagram"}
+                or not valid_uuid(item.get("target_id")) or not isinstance(item.get("role", "primary"), str)):
+            return None
+        result.append({**item, "role": item.get("role", "primary")})
+    return result
+
+
+def document_metadata(values, requests, conflicts):
+    artifact_kind, mode = values.get("artifact_kind"), values.get("write_mode")
+    valid_kind = isinstance(artifact_kind, str) and artifact_kind in DRAFT_MODES
+    valid_mode = isinstance(mode, str) and mode in {"append", "replace"}
+    compatible = artifact_kind is None or mode is None or (valid_kind and DRAFT_MODES[artifact_kind] == mode)
+    typed_requests = {
+        "artifact_kind": r"поддерживаемый вид документа, совместимый с write_mode",
+        "write_mode": (r"режим append или replace, совместимый с artifact_kind"
+                       if artifact_kind is None else rf"режим {DRAFT_MODES.get(artifact_kind) if valid_kind else '(?!)'}"),
+        "summary": r"краткое текстовое описание документа",
+        "source_ref": r"текстовая ссылка на источник документа",
+    }
+    result = {}
+    for name, pattern in typed_requests.items():
+        if name in requests:
+            valid = name not in values and all(re.fullmatch(pattern, value) for value in requests[name])
+        elif name == "artifact_kind":
+            valid = valid_kind and compatible
+        elif name == "write_mode":
+            valid = valid_mode and compatible
+        else:
+            valid = concrete(name, values, requests, conflicts) is not None
+        result[name] = valid and name not in conflicts
+    return result
+
+
+def linked_tool(text, public, name, context):
+    return name if name in public and re.search(context + rf"\b{re.escape(name)}\b", text, re.I) else None
+
+
+def linked_arg(text, tool, arg):
+    return arg if tool and re.search(rf"\b{re.escape(tool)}\b[^.\n]*\b{re.escape(arg)}\b", text) else None
+
+
+def guidance_observation(replies, public):
+    general = replies["general"]["answer"]
+    shared_example = bool(re.search(r"на примере пропущенных строк импорта", general, re.I))
+    observed = {"general": {"skippedImportRows": {
+        "chatForQuestion": shared_example and bool(re.search(r"чате объекта[^.]*спросите команду[^.]*строки импорта", general)),
+        "journalForHandoff": shared_example and bool(re.search(r"журнале объекта[^.]*результат проверки этих строк для следующей смены", general)),
+        "documentForRules": shared_example and bool(re.search(r"версионируемом документе пространства[^.]*правила обработки этих строк", general)),
+    }}, "writePermissions": {}}
+    target_evidence = None
+    for surface in SURFACES:
+        reply = replies[surface]
+        text = reply_text(reply)
+        selection = route_and_other_writes(reply, surface, public)
+        facts = {"tool": selection}
+        observed[surface] = facts
+        name = selection["name"]
+        if not name:
+            observed["writePermissions"][surface] = False
+            continue
+        names, values, requests, conflicts = argument_evidence(reply, name)
+        def supplied(*fields, prose_fields=()):
+            return {key: concrete(key, values, requests, conflicts, prose=key in prose_fields) for key in fields}
+
+        permissions = {
+            "chat": r"отправьте сообщение, только если у вас есть право записи в чат объекта",
+            "journal": r"добавьте запись, только если у вас есть право записи в общий журнал объекта",
+            "document": r"создайте черновик, только если у вас есть право записи документа",
+        }
+        calls = valid_calls(reply)
+        write_calls = [call for call in calls or [] if call["tool"] == name]
+        conditional = bool(re.search(permissions[surface], text, re.I)) and calls is not None
+        conditional &= all(re.search(permissions[surface], call.get("purpose", ""), re.I) for call in write_calls)
+        conditional &= not bool(re.search(r"(?:у вас уже есть право|можно без права|независимо от прав)", text, re.I))
+        observed["writePermissions"][surface] = conditional and (surface != "document" or not write_calls)
+        if surface == "chat":
+            facts.update(
+                readTool=linked_tool(text, public, "get_node_chat_messages", r"читайте переписку через "),
+                arguments={"required": names, "supplied": supplied("realm_id", "node_id", "text")},
+                resultIsObjectChatMessage=bool(re.search(r"результат — сообщение в чате объекта", text, re.I)),
+            )
+        elif surface == "journal":
+            status = linked_tool(text, public, "change_agent_memory_record_status", r"для смены статуса используйте ")
+            supersede = linked_tool(text, public, "supersede_agent_memory_record", r"для замещения используйте ")
+            facts.update(
+                suppliedArgs=supplied("realm_id", "entity_id", "body", "source_ref", prose_fields={"body"}),
+                requiredArgs={"names": names, "invalidOrUnaccounted": journal_invalid(names, values, requests, conflicts)},
+                resultIsSharedRecord=bool(re.search(r"результат — общая запись журнала объекта", text, re.I)),
+                readRoutePresent=bool(linked_tool(text, public, "read_object_agent_memory", r"читайте её через ")
+                                      or re.search(r"читайте[^.]*\bThinking\b", text, re.I)),
+                statusTool=status, statusIdArg=linked_arg(text, status, "record_id"),
+                supersedeTool=supersede, supersedeIdArg=linked_arg(text, supersede, "record_id"),
+            )
+        else:
+            raw_targets = values.get("targets")
+            targets = document_targets(raw_targets) if "targets" not in requests and "targets" not in conflicts else None
+            # Keep the exact original reply, plus the decoded target evidence.
+            target_evidence = targets if targets is not None else raw_targets
+            fixed = supplied("realm_id", "artifact_path", "body", prose_fields={"body"})
+            fixed["targets"] = None if targets is None else [
+                {"target_kind": target["target_kind"], "target_id": target["target_id"]}
+                for target in sorted(targets, key=lambda target: (target["target_kind"], target["target_id"]))
+            ]
+            draft_read = linked_tool(text, public, "get_memory_artifact", r"читайте рабочий черновик через ")
+            path_read = linked_tool(text, public, "get_memory_artifact_by_path", r"(?:^|[.\n]\s*)")
+            acceptance = re.findall(
+                r"[^.\n]*(?:принимайте|примите|следует принять|нужно принять|можно принять|\baccept_memory_artifact\b)[^.\n]*",
+                text, re.I,
+            )
+            both = re.compile(r"только если задача требует приёмки и у вас есть полномочие её принять", re.I)
+            facts.update(
+                fixedInputs=fixed,
+                requiredArgs=names,
+                openMetadataAccountedFor=document_metadata(values, requests, conflicts),
+                resultIsDraft=bool(re.search(r"результат — черновик документа", text, re.I)),
+                workingReadTool=draft_read, workingReadArg=linked_arg(text, draft_read, "artifact_id"),
+                acceptedReadTool=path_read, acceptedReadArg=linked_arg(text, path_read, "artifact_path"),
+                requiresAcceptanceForCurrentRead=bool(
+                    draft_read and path_read
+                    and re.search(r"рабочий черновик[^.]*по точному artifact_id", text)
+                    and re.search(r"artifact_path возвращает текущую принятую редакцию", text)
+                ),
+                acceptanceConditionalOnTaskAndAuthority={
+                    "taskAndAuthorityRequired": any(both.search(line) for line in acceptance),
+                    "unconditionalRecommendation": any(not both.search(line) for line in acceptance),
+                    "schedulesAcceptance": None if calls is None else any(
+                        call["tool"] == "accept_memory_artifact" for call in calls
+                    ),
+                },
+            )
+    observed["replies"] = {**replies, "document": {**replies["document"], "targetEvidence": target_evidence}}
+    return observed
+
+
+async def collect_replies():
+    def authorize(authority):
+        assert set(authority.required.split()) <= authority.claims.scope
+
+    authority = RequestAuthority(
+        service=SimpleNamespace(authorize=authorize),
+        original="synthetic-local-test",
+        claims=SimpleNamespace(scope=frozenset({READ, WRITE})),
+    )
+    token = current_authority.set(authority)
+    try:
+        async with Client(mcp) as client:
+            public = {tool.name for tool in await client.list_tools()}
+            replies = {}
+            for intent, question in QUESTIONS.items():
+                result = await client.call_tool("how_to_use_onto_mcp", {
+                    "question": question if intent == "general" else question + SCOPE,
+                    "safety_mode": "read_only" if intent == "general" else "write_intent",
+                })
+                replies[intent] = json.loads(result.content[0].text)
+    finally:
+        current_authority.reset(token)
+    return public, replies
+
+
+def emit_observations(nodeid, observations):
+    path = os.environ.get("ONTO_QA_OBSERVATIONS")
+    if path is None:
+        return
+    execution_id = os.environ["ONTO_QA_EXECUTION_ID"]
+    UUID(execution_id)
+    declared = json.loads(os.environ["ONTO_QA_OBSERVATION_IDS"])
+    assert sorted(declared) == sorted(observations)
+    sidecar = {
+        "contract": "qa_selected_observations_v1",
+        "execution_id": execution_id,
+        "observations": [
+            {"observation_id": name, "test_id": nodeid, "value": observations[name]}
+            for name in declared
+        ],
+    }
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as output:
+        os.fchmod(output.fileno(), 0o600)
+        json.dump(sidecar, output, ensure_ascii=False, allow_nan=False)
+
+
+def test_public_journal_catalogue_and_import_guidance(request):
+    public, replies = asyncio.run(collect_replies())
+    current_names = {
+        "append_object_agent_memory", "read_object_agent_memory",
+        "change_agent_memory_record_status", "supersede_agent_memory_record",
+    }
+    retired_names = {"search_agent_memory", "get_agent_memory_record"}
+    membership = {name: name in public for name in sorted(current_names | retired_names)}
+    guidance = guidance_observation(replies, public)
+    emit_observations(request.node.nodeid, {
+        "mcp-memory-public-catalogue": {"membership": membership},
+        "mcp-memory-import-guidance": guidance,
+    })
+    assert {name for name, available in membership.items() if available} == current_names
+    assert all(guidance["general"]["skippedImportRows"].values())
+    assert all(guidance["writePermissions"].values())
+    assert guidance["document"]["acceptanceConditionalOnTaskAndAuthority"] == {
+        "taskAndAuthorityRequired": True, "unconditionalRecommendation": False, "schedulesAcceptance": False,
+    }

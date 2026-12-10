@@ -946,9 +946,13 @@ class ServerRuntimeTests(unittest.TestCase):
         }
         self.assertEqual(len(baseline_tools), 69)
         self.assertNotIn("create_relations_batch", baseline_tools)
-        self.assertEqual(
-            candidate_tools.keys(), baseline_tools.keys() | {"create_relations_batch"}
-        )
+        retired = {"search_agent_memory", "get_agent_memory_record"}
+        added = {
+            "create_relations_batch", "read_object_agent_memory", "append_object_agent_memory",
+            "change_agent_memory_record_status", "supersede_agent_memory_record",
+        }
+        preserved = baseline_tools.keys() - retired
+        self.assertEqual(candidate_tools.keys(), preserved | added)
         # OAuth explicitly changes only scope/safety metadata and write guidance.
         # Preserve the independent golden and assert every other field/envelope.
         from onto_mcp.oauth import READ, WRITE
@@ -956,7 +960,7 @@ class ServerRuntimeTests(unittest.TestCase):
             (Path(__file__).parent / "fixtures" / "oauth_scope_inventory.json").read_text()
         )
         self.assertEqual(set(candidate_tools), set(approved["read"] + approved["read_write"]))
-        for tool_name in sorted(baseline_tools):
+        for tool_name in sorted(preserved):
             expected = copy.deepcopy(baseline_tools[tool_name])
             metadata = expected["metadata"]
             read_only = tool_name in approved["read"]

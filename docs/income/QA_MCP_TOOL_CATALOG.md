@@ -174,46 +174,15 @@
 - verify exact POST path, bare body, ambient auth, both success shapes, every closed backend error, invalid response, timeout/disconnect ambiguity, exact retry guidance, and raw-snippet absence
 - verify the existing v1 governance preflight and read-only realm-agent discovery behavior remain unchanged
 
-### Agent Memory Tools
+### Object Journal Tools
 
-AgentMemory records and MemoryArtifacts are separate tool families:
-- Use `search_agent_memory` and `get_agent_memory_record` only for canonical target-scoped agent-memory records.
-- Use `search_memory_artifacts`, `get_memory_artifact`, and `get_memory_artifact_by_path` for MemoryArtifact read/search requests.
-- A zero-result `search_agent_memory` call is not evidence that no MemoryArtifact exists.
-- For object/node-scoped MemoryArtifact searches, use `target_kind=entity` with the object id as `target_id`; `target_kind=node` is not supported by these tools.
+- `read_object_agent_memory(realm_id, entity_id, first=0, offset=100)` forwards pagination to the object journal endpoint and returns the full Core page, including each record body and page metadata. Verify server order, full content, and empty pages.
+- `append_object_agent_memory` creates a shared journal record with server-assigned identity, author and creation time. Verify that existing targets and roles are preserved and that the object is linked when it is absent.
+- `change_agent_memory_record_status(realm_id, record_id, status)` passes the requested status to Core. Verify both permitted outcomes and the bounded `Onto API error 409.` conflict response.
+- `supersede_agent_memory_record` submits one request with `record_id` in the path, `status=accepted`, and all intended targets in the body. Verify the predecessor and successor in the journal.
+- Check the public catalogue, delegated read/write scopes and conditional guidance for using chat, the object journal and versioned documents.
 
-#### `search_agent_memory(realm_id, target_kind, target_id, memory_kind="", status="", reality="", author_id="", source_ref="", branch_id="", query="", first=0, offset=100)`
-- Purpose: searches dedicated canonical agent-memory records attached to an explicit target in a realm. It does not search MemoryArtifacts.
-- Logic:
-- calls only Onto `POST /realm/{realmId}/agent-memory/search`
-- requires `realm_id`, `target_kind`, and `target_id`
-- allows first-wave target kinds `realm`, `template`, `entity`, and `diagram`; use `entity` for object/node ids
-- sends `memory_kind`, `status`, `reality`, `author_id`, `source_ref`, `branch_id`, and `query` only when supplied
-- omitting `memory_kind` leaves backend search unconstrained by memory kind
-- omitting `status` and `reality` sends no implicit lifecycle or reality filters
-- passes backend-supported pagination as top-level `first` and `offset`
-- renders compact search data and forces any returned search item `body` field to `null`
-- does not call entity, template/meta, relation, diagram, search, or node-chat APIs
-- QA focus:
-- verify required-field validation before any backend call
-- verify omitted optional filters are absent from the request body
-- verify explicit filters are passed through using backend snake_case names
-- verify mixed `memory_kind`, `status`, and `reality` records can appear when filters are omitted
-- verify list/search includes `status` and `reality`
-- verify list/search does not expose full `body`
-- verify unsupported target kind and invalid UUIDs are rejected without fallback
-
-#### `get_agent_memory_record(realm_id, record_id)`
-- Purpose: reads one full canonical agent-memory record by `record_id`; it does not read MemoryArtifacts by `artifact_id`.
-- Logic:
-- calls only Onto `GET /realm/{realmId}/agent-memory/{recordId}`
-- requires explicit `realm_id` and `record_id`
-- returns the backend canonical record, including `body`
-- does not call ordinary Onto APIs or object/node chat
-- QA focus:
-- verify the dedicated read-by-id route is used
-- verify full `body` is visible in read-by-id output
-- verify invalid or missing ids are rejected before any backend call
+### MemoryArtifact Tools
 
 #### `create_memory_artifact_draft(realm_id, artifact_path, artifact_kind, write_mode, body, summary, source_ref, targets, supersedes_artifact_id=None, source_context=None, review_destination=None, agent_principal="")`
 - Purpose: creates a draft `MemoryArtifact` over the dedicated backend artifact surface.
@@ -237,7 +206,7 @@ AgentMemory records and MemoryArtifacts are separate tool families:
 - calls only Onto `GET /realm/{realmId}/agent-memory/artifact/{artifactId}`
 - returns full backend artifact data including body, targets, append entries when returned, and compact audit summary
 - does not expose backend-only full audit event streams
-- does not use `get_agent_memory_record`; `artifact_id` and `record_id` are different identifiers
+- uses the exact `artifact_id` for a working or accepted revision
 - QA focus:
 - verify read-by-id uses the dedicated artifact route
 - verify full read includes `body`
@@ -273,7 +242,6 @@ AgentMemory records and MemoryArtifacts are separate tool families:
 - supports `artifact_kind`, `write_mode`, `artifact_path`, `review_destination`, target kind/id, `query`, `first`, and `offset`
 - returns compact list/search output and suppresses any unexpected `body` or `append_entries` fields in list items
 - does not expose full audit event streams
-- does not use `search_agent_memory`; target-scoped MemoryArtifact search belongs to this tool
 - object/node ids must be searched with `target_kind=entity`, not `target_kind=node`
 - QA focus:
 - verify compact search/list output does not expose full body
@@ -833,7 +801,7 @@ AgentMemory records and MemoryArtifacts are separate tool families:
 
 ## Suggested QA Order
 1. Read-only smoke: `list_available_realms`, `search_templates`, `search_entities`, `search_entities_with_related_meta`, `search_entities_by_relations`
-2. Agent memory record tools: `search_agent_memory`, `get_agent_memory_record`
+2. Object journal tools: `read_object_agent_memory`, `append_object_agent_memory`, `change_agent_memory_record_status`, `supersede_agent_memory_record`
 3. Realm-agent governance proposal preflight: `preflight_realm_agent_governance_proposal` after submit before sheet/positions and repeated immediately before accept
 4. Memory artifact tools: `create_memory_artifact_draft`, `update_memory_artifact_draft`, `append_memory_artifact`, `submit_memory_artifact`, `accept_memory_artifact`, `revoke_memory_artifact`, `supersede_memory_artifact`, `search_memory_artifacts`, `get_memory_artifact`, `get_memory_artifact_by_path`, `get_own_memory_artifact_draft_by_path`
 5. Template lifecycle: `save_template`, `get_template`, `link_template_to_parents`, `delete_template`

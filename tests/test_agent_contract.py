@@ -1081,7 +1081,7 @@ class AgentContractTests(unittest.TestCase):
         self.assertIn("get_memory_artifact", _next_tools(response))
         self.assertNotIn("search_agent_memory", _next_tools(response))
         self.assertNotIn("get_agent_memory_record", _next_tools(response))
-        self.assertIn("search_agent_memory", " ".join(response["safety_notes"]))
+        self.assertIn("read_object_agent_memory", " ".join(response["safety_notes"]))
 
     def test_memory_artifact_path_read_prefers_accepted_path_lookup(self) -> None:
         response = api_resources.how_to_use_onto_mcp(
