@@ -19,6 +19,7 @@ from typing_extensions import NotRequired, TypedDict
 
 from .about_content import ABOUT_ONTO_FULL, ABOUT_ONTO_TOPICS
 from .agent_contract import build_how_to_response
+from .memory_artifact_contract import WRITE_MODE_BY_KIND
 from .connector_guidance import CONNECTOR_GUIDANCE
 from .http_auth import get_http_api_key
 from .oauth import (OAuthError, authorize_registered, current_authority, tool_error,
@@ -114,6 +115,16 @@ class _AboutRealmInputBoundary:
 if hasattr(mcp, "add_middleware"):
     mcp.add_middleware(_AboutRealmInputBoundary())
     mcp.add_middleware(BatchCancellationBoundary())
+
+
+class _AgentMemoryTarget(TypedDict):
+    target_kind: Literal["realm", "template", "entity", "diagram"]
+    target_id: str
+    role: Literal["primary", "related", "evidence", "handoff_target"]
+
+
+_AgentMemoryText = Annotated[str, Field(min_length=1)]
+_AgentMemoryTargets = Annotated[list[_AgentMemoryTarget], Field(min_length=1)]
 
 
 class _MemoryArtifactTarget(TypedDict):
@@ -903,7 +914,9 @@ def _format_onto_api_error(
     backend_response_received: bool,
 ) -> str:
     payload = _credential_safe_value(_parse_json_object(text))
-    if payload.get("code") == "UNKNOWN_AGENT_PRINCIPAL":
+    if payload.get("code") == "UNKNOWN_AGENT_PRINCIPAL" and not (
+        status == 409 and tool_name == "change_agent_memory_record_status"
+    ):
         error = {
             "type": "validation_error",
             "tool_name": tool_name,
@@ -2110,17 +2123,7 @@ def _format_node_chat_messages(realm_id: str, node_id: str, messages: list[dict[
 
 
 _AGENT_MEMORY_TARGET_KINDS = {"realm", "template", "entity", "diagram"}
-_AGENT_MEMORY_MAX_OFFSET = 500
-_MEMORY_ARTIFACT_APPEND_KINDS = {"worklog", "handoff", "review_log"}
-_MEMORY_ARTIFACT_REPLACE_KINDS = {
-    "decision",
-    "review_protocol",
-    "test_strategy",
-    "operation_matrix",
-    "capability_dossier",
-}
-_MEMORY_ARTIFACT_KINDS = _MEMORY_ARTIFACT_APPEND_KINDS | _MEMORY_ARTIFACT_REPLACE_KINDS
-_MEMORY_ARTIFACT_WRITE_MODES = {"append", "replace"}
+_MEMORY_ARTIFACT_WRITE_MODES = frozenset(WRITE_MODE_BY_KIND.values())
 _MEMORY_ARTIFACT_MAX_OFFSET = 500
 
 
@@ -2150,53 +2153,12 @@ def _add_optional_text_filter(payload: dict[str, Any], field_name: str, value: s
         payload[field_name] = value.strip()
 
 
-def _build_agent_memory_search_payload(
-    *,
-    target_kind: str,
-    target_id: str,
-    memory_kind: str = "",
-    status: str = "",
-    reality: str = "",
-    author_id: str = "",
-    source_ref: str = "",
-    branch_id: str = "",
-    query: str = "",
-    first: int = 0,
-    offset: int = 100,
-) -> dict[str, Any]:
-    if not isinstance(first, int):
-        raise RuntimeError("Parameter 'first' must be an integer.")
-    if first < 0:
-        raise RuntimeError("Parameter 'first' must not be negative.")
-    if not isinstance(offset, int):
-        raise RuntimeError("Parameter 'offset' must be an integer.")
-    if offset <= 0:
-        raise RuntimeError("Parameter 'offset' must be greater than zero.")
-    if offset > _AGENT_MEMORY_MAX_OFFSET:
-        raise RuntimeError(f"Parameter 'offset' must not exceed {_AGENT_MEMORY_MAX_OFFSET}.")
-
-    payload: dict[str, Any] = {
-        "target_kind": _normalize_agent_memory_target_kind(target_kind),
-        "target_id": _normalize_uuid_text(target_id, "target_id"),
-        "first": first,
-        "offset": offset,
-    }
-    _add_optional_text_filter(payload, "memory_kind", memory_kind)
-    _add_optional_text_filter(payload, "status", status)
-    _add_optional_text_filter(payload, "reality", reality)
-    _add_optional_text_filter(payload, "author_id", author_id)
-    _add_optional_text_filter(payload, "source_ref", source_ref)
-    _add_optional_text_filter(payload, "branch_id", branch_id)
-    _add_optional_text_filter(payload, "query", query)
-    return payload
-
-
 def _normalize_memory_artifact_kind(artifact_kind: str) -> str:
     normalized_artifact_kind = (artifact_kind or "").strip().lower()
     if not normalized_artifact_kind:
         raise RuntimeError("Parameter 'artifact_kind' is required and cannot be empty.")
-    if normalized_artifact_kind not in _MEMORY_ARTIFACT_KINDS:
-        supported = ", ".join(sorted(_MEMORY_ARTIFACT_KINDS))
+    if normalized_artifact_kind not in WRITE_MODE_BY_KIND:
+        supported = ", ".join(sorted(WRITE_MODE_BY_KIND))
         raise RuntimeError(f"Parameter 'artifact_kind' must be one of: {supported}.")
     return normalized_artifact_kind
 
@@ -2212,7 +2174,7 @@ def _normalize_memory_artifact_write_mode(write_mode: str) -> str:
 
 
 def _validate_memory_artifact_kind_write_mode(artifact_kind: str, write_mode: str) -> None:
-    expected_write_mode = "append" if artifact_kind in _MEMORY_ARTIFACT_APPEND_KINDS else "replace"
+    expected_write_mode = WRITE_MODE_BY_KIND[artifact_kind]
     if write_mode != expected_write_mode:
         raise RuntimeError(f"Parameter 'write_mode' for artifact kind '{artifact_kind}' must be '{expected_write_mode}'.")
 
@@ -2546,78 +2508,6 @@ def _format_memory_artifact_record(prefix: str, artifact: Any) -> str:
         lines.append(f"last_audit_event_at: {audit_summary.get('last_event_at', 'N/A')}")
 
     lines.extend(["", "Memory artifact data:", json.dumps(artifact, ensure_ascii=False, indent=2)])
-    return "\n".join(lines)
-
-
-def _extract_agent_memory_search_page(data: Any) -> dict[str, Any]:
-    if not isinstance(data, dict):
-        raise RuntimeError(f"Expected agent memory search response object, got: {type(data)}")
-    items = data.get("items")
-    if not isinstance(items, list):
-        raise RuntimeError(f"Expected agent memory search response items list, got: {type(items)}")
-    return data
-
-
-def _compact_agent_memory_record(record: dict[str, Any]) -> dict[str, Any]:
-    compact_record = dict(record)
-    if "body" in compact_record:
-        compact_record["body"] = None
-    return compact_record
-
-
-def _format_agent_memory_search_results(
-    realm_id: str,
-    target_kind: str,
-    target_id: str,
-    page: dict[str, Any],
-) -> str:
-    items = [_compact_agent_memory_record(item) for item in page["items"] if isinstance(item, dict)]
-    total = page.get("total", len(items))
-    first = page.get("first", "N/A")
-    offset = page.get("offset", "N/A")
-
-    if not items:
-        return (
-            f"No agent memory records found for {target_kind}:{target_id} in realm {realm_id}. "
-            f"total: {total}, first: {first}, offset: {offset}."
-        )
-
-    lines = [
-        f"Found {len(items)} agent memory record(s) for {target_kind}:{target_id} in realm {realm_id}.",
-        f"total: {total}, first: {first}, offset: {offset}",
-        "",
-    ]
-    for index, record in enumerate(items, 1):
-        lines.append(f"{index}. {record.get('title', 'N/A')}")
-        lines.append(f"   ID: {record.get('id', 'N/A')}")
-        lines.append(f"   memory_kind: {record.get('memory_kind', 'N/A')}")
-        lines.append(f"   status: {record.get('status', 'N/A')}")
-        lines.append(f"   reality: {record.get('reality', 'N/A')}")
-        lines.append(f"   summary: {record.get('summary', 'N/A')}")
-        lines.append("")
-
-    lines.append("Agent memory search data:")
-    lines.append(json.dumps({**page, "items": items}, ensure_ascii=False, indent=2))
-    return "\n".join(lines)
-
-
-def _format_agent_memory_record(record: Any) -> str:
-    if not isinstance(record, dict):
-        return f"Unexpected agent memory record response format: {type(record)}"
-
-    lines = [
-        "Agent memory record:",
-        f"ID: {record.get('id', 'N/A')}",
-        f"realm_id: {record.get('realm_id', 'N/A')}",
-        f"memory_kind: {record.get('memory_kind', 'N/A')}",
-        f"status: {record.get('status', 'N/A')}",
-        f"reality: {record.get('reality', 'N/A')}",
-        f"title: {record.get('title', 'N/A')}",
-        f"summary: {record.get('summary', 'N/A')}",
-        "",
-        "Agent memory record data:",
-        json.dumps(record, ensure_ascii=False, indent=2),
-    ]
     return "\n".join(lines)
 
 
@@ -2975,80 +2865,144 @@ def search_entities_by_relations(
     return _format_entities_summary("Found", realm_id.strip(), entities, page_metadata)
 
 
+def _object_agent_memory_url(realm_id: str) -> str:
+    realm = _normalize_uuid_text(realm_id, "realm_id")
+    return f"{ONTO_API_BASE}/realm/{realm}/agent-memory"
+
+
+def _agent_memory_create_payload(
+    targets: list[_AgentMemoryTarget],
+    optional: dict[str, Any],
+    **fields: Any,
+) -> dict[str, Any]:
+    for key, value in fields.items():
+        if isinstance(value, str) and not value.strip():
+            raise RuntimeError(f"Parameter '{key}' is required and cannot be empty.")
+    for target in targets:
+        _normalize_uuid_text(target["target_id"], "target_id")
+    for predecessor in optional.get("supersedes") or []:
+        _normalize_uuid_text(predecessor, "supersedes")
+    return {
+        **fields,
+        "targets": targets,
+        **{key: value for key, value in optional.items() if value is not None},
+    }
+
+
 @mcp.tool
-def search_agent_memory(
+def read_object_agent_memory(
     realm_id: str,
-    target_kind: str,
-    target_id: str,
-    memory_kind: str = "",
-    status: str = "",
-    reality: str = "",
-    author_id: str = "",
-    source_ref: str = "",
-    branch_id: str = "",
-    query: str = "",
-    first: int = 0,
-    offset: int = 100,
-) -> str:
-    """
-    Search dedicated agent-memory records attached to an explicit realm-scoped target.
-
-    Uses only the backend agent-memory search endpoint. Optional filters are sent
-    only when supplied; omitted status and reality do not add lifecycle filters.
-    Search output is compact and does not expose memory bodies.
-    """
-    if not realm_id or not realm_id.strip():
-        return "Parameter 'realm_id' is required and cannot be empty."
-
+    entity_id: str,
+    first: Annotated[int, Field(strict=True, ge=0)] = 0,
+    offset: Annotated[int, Field(strict=True, gt=0)] = 100,
+) -> dict[str, Any] | str:
+    """Read a page of full object journal records in Core order, with pagination metadata."""
     try:
-        payload = _build_agent_memory_search_payload(
-            target_kind=target_kind,
-            target_id=target_id,
-            memory_kind=memory_kind,
-            status=status,
-            reality=reality,
-            author_id=author_id,
-            source_ref=source_ref,
-            branch_id=branch_id,
-            query=query,
-            first=first,
-            offset=offset,
+        realm = _normalize_uuid_text(realm_id, "realm_id")
+        entity = _normalize_uuid_text(entity_id, "entity_id")
+        return _request_json(
+            "GET",
+            f"{ONTO_API_BASE}/realm/{realm}/entity/{entity}/agent-memory",
+            query_params={"first": first, "offset": offset},
         )
-        data = _request_json(
-            "POST",
-            f"{ONTO_API_BASE}/realm/{realm_id.strip()}/agent-memory/search",
-            json_payload=payload,
-            timeout=30,
-        )
-        page = _extract_agent_memory_search_page(data)
     except RuntimeError as exc:
         return str(exc)
-
-    return _format_agent_memory_search_results(
-        realm_id.strip(),
-        payload["target_kind"],
-        payload["target_id"],
-        page,
-    )
 
 
 @mcp.tool
-def get_agent_memory_record(realm_id: str, record_id: str) -> str:
-    """Read one full canonical agent-memory record by id, including body."""
-    if not realm_id or not realm_id.strip():
-        return "Parameter 'realm_id' is required and cannot be empty."
-
+def append_object_agent_memory(
+    realm_id: str,
+    entity_id: str,
+    memory_kind: _AgentMemoryText,
+    title: _AgentMemoryText,
+    summary: _AgentMemoryText,
+    body: _AgentMemoryText,
+    reality: _AgentMemoryText,
+    status: _AgentMemoryText,
+    author_kind: _AgentMemoryText,
+    source_kind: _AgentMemoryText,
+    source_ref: _AgentMemoryText,
+    source_context: dict[str, Any],
+    targets: list[_AgentMemoryTarget] | None = None,
+    branch_id: str | None = None,
+    expires_at: str | None = None,
+    supersedes: list[str] | None = None,
+    refs: list[str] | None = None,
+    tags: list[str] | None = None,
+) -> dict[str, Any] | str:
+    """Append a shared journal record linked to the object and return the full Core record."""
     try:
-        normalized_record_id = _normalize_uuid_text(record_id, "record_id")
-        data = _request_json(
-            "GET",
-            f"{ONTO_API_BASE}/realm/{realm_id.strip()}/agent-memory/{normalized_record_id}",
-            timeout=30,
+        url = _object_agent_memory_url(realm_id)
+        entity = uuid.UUID(_normalize_uuid_text(entity_id, "entity_id"))
+        linked_targets = list(targets or ())
+        if not any(
+            target["target_kind"] == "entity"
+            and uuid.UUID(_normalize_uuid_text(target["target_id"], "target_id")) == entity
+            for target in linked_targets
+        ):
+            linked_targets.append({"target_kind": "entity", "target_id": str(entity), "role": "primary"})
+        payload = _agent_memory_create_payload(
+            linked_targets,
+            dict(branch_id=branch_id, expires_at=expires_at, supersedes=supersedes, refs=refs, tags=tags),
+            memory_kind=memory_kind, title=title, summary=summary, body=body, reality=reality,
+            status=status, author_kind=author_kind, source_kind=source_kind,
+            source_ref=source_ref, source_context=source_context,
         )
+        return _request_json("POST", url, json_payload=payload)
     except RuntimeError as exc:
         return str(exc)
 
-    return _format_agent_memory_record(data)
+
+@mcp.tool
+def change_agent_memory_record_status(
+    realm_id: str,
+    record_id: str,
+    status: str,
+) -> dict[str, Any] | str:
+    """Request a Core journal status transition by record_id and return the updated record."""
+    try:
+        url = _object_agent_memory_url(realm_id)
+        record = _normalize_uuid_text(record_id, "record_id")
+        return _request_json("POST", f"{url}/{record}/status", json_payload={"status": status})
+    except RuntimeError as exc:
+        return str(exc)
+
+
+@mcp.tool
+def supersede_agent_memory_record(
+    realm_id: str,
+    record_id: str,
+    memory_kind: _AgentMemoryText,
+    title: _AgentMemoryText,
+    summary: _AgentMemoryText,
+    body: _AgentMemoryText,
+    reality: _AgentMemoryText,
+    status: Literal["accepted"],
+    author_kind: _AgentMemoryText,
+    source_kind: _AgentMemoryText,
+    source_ref: _AgentMemoryText,
+    source_context: dict[str, Any],
+    targets: _AgentMemoryTargets,
+    branch_id: str | None = None,
+    expires_at: str | None = None,
+    supersedes: list[str] | None = None,
+    refs: list[str] | None = None,
+    tags: list[str] | None = None,
+) -> dict[str, Any] | str:
+    """Supersede record_id in one Core operation. Explicitly link the successor to each target, including the object to keep it in that journal."""
+    try:
+        url = _object_agent_memory_url(realm_id)
+        record = _normalize_uuid_text(record_id, "record_id")
+        payload = _agent_memory_create_payload(
+            targets,
+            dict(branch_id=branch_id, expires_at=expires_at, supersedes=supersedes, refs=refs, tags=tags),
+            memory_kind=memory_kind, title=title, summary=summary, body=body, reality=reality,
+            status=status, author_kind=author_kind, source_kind=source_kind,
+            source_ref=source_ref, source_context=source_context,
+        )
+        return _request_json("POST", f"{url}/{record}/supersede", json_payload=payload)
+    except RuntimeError as exc:
+        return str(exc)
 
 
 @mcp.tool

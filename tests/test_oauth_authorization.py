@@ -491,7 +491,7 @@ def test_fresh_introspection_and_request_contract(setup):
 def test_scope_inventory_and_direct_boundaries(setup):
     from onto_mcp.agent_contract import load_agent_contract
 
-    assert len(EXPECTED_READ) == 28 and len(EXPECTED_WRITE) == 42
+    assert len(EXPECTED_READ) == 27 and len(EXPECTED_WRITE) == 45
     assert not EXPECTED_READ & EXPECTED_WRITE
     assert READ_TOOLS == EXPECTED_READ
     assert WRITE_TOOLS == EXPECTED_WRITE

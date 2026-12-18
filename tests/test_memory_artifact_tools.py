@@ -769,10 +769,9 @@ class MemoryArtifactToolTests(unittest.TestCase):
         self.assertFalse(hasattr(api_resources, "get_memory_artifact_audit"))
         self.assertFalse(hasattr(api_resources, "read_memory_artifact_audit"))
 
-    def test_existing_agent_memory_read_tools_are_not_repurposed(self) -> None:
-        self.assertIn("target_kind", inspect.signature(api_resources.search_agent_memory).parameters)
-        self.assertIn("record_id", inspect.signature(api_resources.get_agent_memory_record).parameters)
-        self.assertNotIn("artifact_path", inspect.signature(api_resources.search_agent_memory).parameters)
+    def test_object_journal_reader_keeps_its_own_object_input(self) -> None:
+        params = inspect.signature(api_resources.read_object_agent_memory).parameters
+        self.assertEqual(list(params), ["realm_id", "entity_id", "first", "offset"])
 
 
 if __name__ == "__main__":

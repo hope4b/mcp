@@ -173,9 +173,9 @@
       "node_id": "Node/object identifier for object-chat operations. Usually the same concrete object id used as entity_id.",
       "relation_type_name": "Relation type name. Obtained from search_relation_templates or operator-provided domain context.",
       "field_id": "Entity/template field identifier. Obtained from get_entity, get_template, save_entity_fields, or save_template_fields.",
-      "artifact_id": "MemoryArtifact identifier. Obtained from search_memory_artifacts, create_memory_artifact_draft, get_memory_artifact, or path-based artifact reads. Do not obtain this with search_agent_memory.",
+      "artifact_id": "MemoryArtifact identifier. Obtained from search_memory_artifacts, create_memory_artifact_draft, get_memory_artifact, or path-based artifact reads.",
       "proposal_artifact_id": "Exact proposed realm-agent Constitution, charter, or registry MemoryArtifact identifier.",
-      "record_id": "Canonical agent-memory record identifier. Obtained from search_agent_memory. This is not a MemoryArtifact id.",
+      "record_id": "Canonical agent-memory record identifier. Obtained from read_object_agent_memory. This is not a MemoryArtifact id.",
       "thread_external_id": "External thread id stored through the session-state helper tools."
     },
     "edges": [
@@ -195,7 +195,7 @@
       {"from": "create_existing_link_representation", "requires": ["realm_id", "diagram_id", "start_representation_id", "end_representation_id", "onto_nodes_link_type_name"], "produces": []},
       {"from": "search_context_tags", "requires": ["realm_id"], "produces": ["tag_id"]},
       {"from": "search_relation_templates", "requires": ["realm_id"], "produces": ["relation_type_name", "template_id"]},
-      {"from": "search_agent_memory", "requires": ["realm_id", "entity_id"], "produces": ["record_id"]},
+      {"from": "read_object_agent_memory", "requires": ["realm_id", "entity_id"], "produces": ["record_id"]},
       {"from": "search_memory_artifacts", "requires": ["realm_id"], "produces": ["artifact_id"]},
       {"from": "get_memory_artifact_by_path", "requires": ["realm_id", "artifact_path"], "produces": ["artifact_id"]},
       {"from": "get_node_chat_messages", "requires": ["realm_id", "node_id"], "produces": []}
@@ -395,12 +395,12 @@
       "tools": ["get_node_chat_messages", "create_node_chat_message"]
     },
     "agent_memory": {
-      "purpose": "Read target-scoped canonical agent-memory records; not MemoryArtifacts.",
+      "purpose": "Read, append, change status and supersede shared object journal records.",
       "required_ids": ["realm_id", "target_id"],
       "produced_ids": ["record_id"],
-      "first_reads": ["list_available_realms", "search_agent_memory", "get_agent_memory_record"],
+      "first_reads": ["list_available_realms", "read_object_agent_memory"],
       "safety": "read_only",
-      "tools": ["search_agent_memory", "get_agent_memory_record"]
+      "tools": ["read_object_agent_memory", "append_object_agent_memory", "change_agent_memory_record_status", "supersede_agent_memory_record"]
     },
     "memory_artifact_read": {
       "purpose": "Read and search MemoryArtifacts through the dedicated artifact API; not canonical agent-memory records.",
@@ -487,7 +487,7 @@
       "families": ["workspace_discovery", "node_chat"]
     },
     "memory": {
-      "description": "Read, write, or transition MemoryArtifacts and read target-scoped canonical agent-memory records.",
+      "description": "Read, write or transition versioned MemoryArtifacts and shared object journal records.",
       "keywords": ["memory", "memoryartifact", "memory artifact", "artifact", "agent memory", "worklog", "decision", "handoff"],
       "families": ["workspace_discovery", "agent_memory", "memory_artifact_read", "memory_artifact_write", "memory_artifact_lifecycle"]
     },
@@ -523,10 +523,12 @@
     "search_templates": {"family": "template_discovery", "purpose": "Search templates by name.", "required_inputs": ["realm_id optional"], "produced_outputs": ["template_id"], "dependency_edges": ["realm_id -> template_id"], "safety": "read_only", "review_notes": []},
     "search_relation_templates": {"family": "relation_discovery", "purpose": "Search relation templates.", "required_inputs": ["realm_id"], "produced_outputs": ["relation_type_name", "template_id"], "dependency_edges": ["realm_id -> relation_type_name"], "safety": "read_only", "review_notes": []},
     "search_entities_by_relations": {"family": "relation_discovery", "purpose": "Search entities through direct relation-aware filters.", "required_inputs": ["realm_id", "searched_meta_ids"], "produced_outputs": ["entity_id"], "dependency_edges": ["realm_id + template_id -> entity_id"], "safety": "read_only", "review_notes": ["One-hop structural filtering only."]},
-    "search_agent_memory": {"family": "agent_memory", "purpose": "Search target-scoped canonical agent-memory records, not MemoryArtifacts.", "required_inputs": ["realm_id", "target_kind", "target_id"], "produced_outputs": ["record_id"], "dependency_edges": ["realm_id + target_id -> record_id"], "safety": "read_only", "review_notes": ["Use search_memory_artifacts for MemoryArtifact target/path searches."]},
-    "get_agent_memory_record": {"family": "agent_memory", "purpose": "Read a canonical agent-memory record by record_id, not a MemoryArtifact by artifact_id.", "required_inputs": ["realm_id", "record_id"], "produced_outputs": [], "dependency_edges": ["record_id -> record"], "safety": "read_only", "review_notes": ["Use get_memory_artifact for MemoryArtifact ids."]},
+    "read_object_agent_memory": {"family": "agent_memory", "purpose": "Read a page of complete shared journal records for an object.", "required_inputs": ["realm_id", "entity_id"], "produced_outputs": ["record_id"], "dependency_edges": ["realm_id + entity_id -> record_id"], "safety": "read_only", "review_notes": ["Core supplies pagination metadata and ordering."]},
+    "append_object_agent_memory": {"family": "agent_memory", "purpose": "Append a shared journal record linked to the object.", "required_inputs": ["realm_id", "entity_id", "memory_kind", "title", "summary", "body", "reality", "status", "author_kind", "source_kind", "source_ref", "source_context"], "produced_outputs": ["record_id"], "dependency_edges": ["realm_id + entity_id -> record_id"], "safety": "write", "review_notes": ["Requires write permission for the object journal."]},
+    "change_agent_memory_record_status": {"family": "agent_memory", "purpose": "Change the status of a journal record.", "required_inputs": ["realm_id", "record_id", "status"], "produced_outputs": ["record_id"], "dependency_edges": ["record_id -> updated record"], "safety": "lifecycle", "review_notes": ["Core validates the requested transition."]},
+    "supersede_agent_memory_record": {"family": "agent_memory", "purpose": "Create an accepted successor to a journal record.", "required_inputs": ["realm_id", "record_id", "memory_kind", "title", "summary", "body", "reality", "status", "author_kind", "source_kind", "source_ref", "source_context", "targets"], "produced_outputs": ["record_id"], "dependency_edges": ["record_id + targets -> successor record"], "safety": "lifecycle", "review_notes": ["Supply every intended target of the successor explicitly."]},
     "create_memory_artifact_draft": {"family": "memory_artifact_write", "purpose": "Create a MemoryArtifact draft, optionally carrying predecessor intent for a reviewable replace-mode successor.", "required_inputs": ["realm_id", "artifact_path", "artifact_kind", "write_mode", "body", "summary", "source_ref", "targets"], "produced_outputs": ["artifact_id"], "dependency_edges": ["realm_id + artifact_path -> artifact_id", "optional supersedes_artifact_id -> reviewed successor artifact_id"], "safety": "high_risk", "review_notes": ["Requires target ownership and review destination awareness.", "targets is a non-empty array of objects: target_kind, target_id, and optional role (default primary); never a JSON string.", "For a reviewable replace-mode successor, pass the exact optional supersedes_artifact_id only to this draft call, then read, submit, accept, and read back the accepted artifact; never substitute supersede_memory_artifact."]},
-    "get_memory_artifact": {"family": "memory_artifact_read", "purpose": "Read a MemoryArtifact by exact artifact_id.", "required_inputs": ["realm_id", "artifact_id"], "produced_outputs": ["artifact_id"], "dependency_edges": ["artifact_id -> artifact"], "safety": "read_only", "review_notes": ["Do not use get_agent_memory_record for MemoryArtifact ids."]},
+    "get_memory_artifact": {"family": "memory_artifact_read", "purpose": "Read a MemoryArtifact by exact artifact_id.", "required_inputs": ["realm_id", "artifact_id"], "produced_outputs": ["artifact_id"], "dependency_edges": ["artifact_id -> artifact"], "safety": "read_only", "review_notes": ["Use artifact_id to read a draft."]},
     "get_memory_artifact_by_path": {"family": "memory_artifact_read", "purpose": "Read the current accepted MemoryArtifact by path.", "required_inputs": ["realm_id", "artifact_path"], "produced_outputs": ["artifact_id"], "dependency_edges": ["artifact_path -> artifact_id"], "safety": "read_only", "review_notes": ["Path lookup resolves accepted/current artifacts."]},
     "get_own_memory_artifact_draft_by_path": {"family": "memory_artifact_read", "purpose": "Read own draft/proposed memory artifact by path.", "required_inputs": ["realm_id", "artifact_path", "agent_principal"], "produced_outputs": ["artifact_id"], "dependency_edges": ["artifact_path -> artifact_id"], "safety": "read_only", "review_notes": []},
     "search_memory_artifacts": {"family": "memory_artifact_read", "purpose": "Search accepted MemoryArtifacts compactly.", "required_inputs": ["realm_id"], "produced_outputs": ["artifact_id"], "dependency_edges": ["realm_id -> artifact_id"], "safety": "read_only", "review_notes": ["Use target_kind=entity for object/node ids; target_kind=node is not supported."]},

@@ -30,8 +30,10 @@ not alter these fixed names. Stdio continues to use configured `ONTO_API_KEY`.
 - `search_templates(name_part, realm_id=None, include_children=False, include_parents=False)`
 - `search_relation_templates(realm_id, relation_type_name="", meta_ids=None)`
 - `search_entities_by_relations(realm_id, searched_meta_ids, predicates=None, include_descendants=True, first=0, offset=100, sort=None)`
-- `search_agent_memory(realm_id, target_kind, target_id, memory_kind="", status="", reality="", author_id="", source_ref="", branch_id="", query="", first=0, offset=100)`
-- `get_agent_memory_record(realm_id, record_id)`
+- `read_object_agent_memory(realm_id, entity_id, first=0, offset=100)` reads a page of full journal records in Core order.
+- `append_object_agent_memory` adds a shared journal record linked to the object.
+- `change_agent_memory_record_status(realm_id, record_id, status)` requests a Core status transition.
+- `supersede_agent_memory_record` creates an accepted successor with explicit targets.
 - `create_memory_artifact_draft(realm_id, artifact_path, artifact_kind, write_mode, body, summary, source_ref, source_context=None, review_destination=None, agent_principal="", targets=None)`
 - `get_memory_artifact(realm_id, artifact_id)`
 - `get_memory_artifact_by_path(realm_id, artifact_path)`
