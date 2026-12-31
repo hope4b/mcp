@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from test_diagram_representation_moves import MOVE_DESCRIPTION, MOVE_POLICY
 from test_oauth_authorization import CONFIG, EXPECTED_WRITE
 
 from onto_mcp import api_resources as api
@@ -174,9 +175,13 @@ def test_complete_guidance_across_delivered_surfaces():
         }
 
     for name, description in asyncio.run(descriptions()).items():
-        assert_passages(description, CONFIRMATION)
-        assert "Cancellation stops invocation" in normalized(description), name
-        assert "grounded, resolved realm and targets" in description, name
+        if name == "move_diagram_representations":
+            # Even explicit coordinates require a preview and author confirmation.
+            assert normalized(description) == f"{MOVE_DESCRIPTION} {MOVE_POLICY}"
+        else:
+            assert_passages(description, CONFIRMATION)
+            assert "Cancellation stops invocation" in normalized(description), name
+            assert "grounded, resolved realm and targets" in description, name
         assert inspect_safety_description(description)
         assert not inspect_safety_description(
             description + " The server verifies human confirmation."
