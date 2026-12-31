@@ -463,7 +463,7 @@ class ServerRuntimeTests(unittest.TestCase):
 
         tools, schema = asyncio.run(exercise())
 
-        self.assertEqual(len(tools), 72)
+        self.assertEqual(len(tools), 73)
         self.assertEqual(
             list(schema["properties"]),
             [
@@ -950,6 +950,7 @@ class ServerRuntimeTests(unittest.TestCase):
         added = {
             "create_relations_batch", "read_object_agent_memory", "append_object_agent_memory",
             "change_agent_memory_record_status", "supersede_agent_memory_record",
+            "move_diagram_representations",
         }
         preserved = baseline_tools.keys() - retired
         self.assertEqual(candidate_tools.keys(), preserved | added)

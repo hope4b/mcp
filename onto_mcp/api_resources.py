@@ -20,10 +20,24 @@ from typing_extensions import NotRequired, TypedDict
 from .about_content import ABOUT_ONTO_FULL, ABOUT_ONTO_TOPICS
 from .agent_contract import build_how_to_response
 from .memory_artifact_contract import WRITE_MODE_BY_KIND
-from .connector_guidance import CONNECTOR_GUIDANCE
+from .connector_guidance import CONNECTOR_GUIDANCE, DIAGRAM_MOVE_GUIDANCE
+from .diagram_moves import (
+    DiagramMoves,
+    DiagramUUID,
+    move_result,
+    unknown_outcome as diagram_move_unknown_outcome,
+    valid_arguments as valid_diagram_move_arguments,
+)
 from .http_auth import get_http_api_key
-from .oauth import (OAuthError, authorize_registered, current_authority, tool_error,
-                    required_scopes, READ_TOOLS)
+from .oauth import (
+    READ_TOOLS,
+    OAuthError,
+    authorize_registered,
+    current_authority,
+    required_scopes,
+    strict_json,
+    tool_error,
+)
 from .realm_agent_admission import (
     RealmAgentAdmissionCandidateV1,
     RealmAgentAdmissionResponse,
@@ -112,8 +126,27 @@ class _AboutRealmInputBoundary:
         return await call_next(context)
 
 
+class _DiagramMoveInputBoundary:
+    async def __call__(self, context, call_next):
+        if (
+            context.method == "tools/call"
+            and getattr(context.message, "name", None) == "move_diagram_representations"
+            and not valid_diagram_move_arguments(
+                getattr(context.message, "arguments", None)
+            )
+        ):
+            from fastmcp.exceptions import ToolError
+
+            raise ToolError(
+                '{"code":"INVALID_REQUEST","message":"Expected realm and diagram UUIDs '
+                'and a nonempty batch of representation UUIDs with finite numeric coordinates."}'
+            )
+        return await call_next(context)
+
+
 if hasattr(mcp, "add_middleware"):
     mcp.add_middleware(_AboutRealmInputBoundary())
+    mcp.add_middleware(_DiagramMoveInputBoundary())
     mcp.add_middleware(BatchCancellationBoundary())
 
 
@@ -198,6 +231,8 @@ def _wrap_tool_with_timeout(fn):
         except TimeoutError:
             if authority:
                 authority.cancelled.set()
+            if fn.__name__ == "move_diagram_representations":
+                return diagram_move_unknown_outcome()
             if fn.__name__ == "create_relations_batch":
                 observability["batch_state"].cancel()
                 raise batch_tool_error()
@@ -287,7 +322,9 @@ def _mcp_tool_with_timeout(fn=None, *args, **kwargs):
             },
         )
         description = options.get("description") or inspect.getdoc(inner_fn) or ""
-        if name not in READ_TOOLS:
+        if name == "move_diagram_representations":
+            description += " " + DIAGRAM_MOVE_GUIDANCE
+        elif name not in READ_TOOLS:
             description += " " + MUTATION_GUIDANCE
         options["description"] = description
         return _raw_mcp_tool(*args, **options)(_wrap_tool_with_timeout(inner_fn))
@@ -1822,6 +1859,10 @@ def _format_diagram_representation_details(representations: list[Any]) -> list[s
         if size:
             lines.append(f"   Size: {_format_json_value(size)}")
 
+        for dimension in ("width", "height"):
+            if item.get(dimension) is not None:
+                lines.append(f"   {dimension.capitalize()}: {item[dimension]}")
+
         representation_details = item.get("representationDetails")
         if representation_details:
             lines.append(f"   Placement details: {_format_json_value(representation_details)}")
@@ -1853,6 +1894,18 @@ def _format_get_diagram_summary(diagram_id: str, data: Any) -> str:
     links = data.get("links")
     if isinstance(links, list):
         lines.append(f"Links: {len(links)}")
+        link_details = [
+            {key: link[key] for key in ("startRepresentationId", "endRepresentationId")}
+            for link in links
+            if isinstance(link, dict)
+            and all(
+                isinstance(link.get(key), str)
+                for key in ("startRepresentationId", "endRepresentationId")
+            )
+        ]
+        if link_details:
+            lines.append("Link details:")
+            lines.extend(f"   {_format_json_value(link)}" for link in link_details)
     point_of_view = data.get("pointOfView")
     if isinstance(point_of_view, dict):
         lines.append("Point of view: present")
@@ -4824,6 +4877,34 @@ def get_diagram(realm_id: str, diagram_id: str) -> str:
         return str(exc)
 
     return _format_get_diagram_summary(diagram_id.strip(), data)
+
+
+@mcp.tool
+def move_diagram_representations(
+    realm_id: DiagramUUID,
+    diagram_id: DiagramUUID,
+    moves: DiagramMoves,
+) -> dict[str, Any]:
+    """Move existing diagram representations to absolute diagram coordinates in one batch."""
+    url = f"{ONTO_API_BASE}/realm/{realm_id}/diagram/v2/{diagram_id}/representation/coordinates/batch"
+    try:
+        response = _request_with_canonical_auth(
+            "POST", url, json={"moves": moves}, timeout=30, allow_redirects=False
+        )
+    except OAuthError:
+        raise
+    except _AuthenticationUnavailableError:
+        return {"code": "UNAUTHORIZED", "message": "Core authentication is unavailable."}
+    except (requests.exceptions.RequestException, RuntimeError):
+        return diagram_move_unknown_outcome()
+
+    try:
+        body = strict_json(response.content)
+    except RecursionError:
+        return diagram_move_unknown_outcome()
+    except (ValueError, TypeError):
+        body = {}
+    return move_result(response.status_code, body, moves)
 
 
 @mcp.tool

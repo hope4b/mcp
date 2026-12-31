@@ -7,6 +7,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from .connector_guidance import DIAGRAM_MOVE_GUIDANCE
 from .memory_artifact_contract import WRITE_MODE_BY_KIND
 
 
@@ -123,6 +124,13 @@ def build_how_to_response(question: str = "", safety_mode: str = "read_only") ->
 
     if not normalized_question:
         return _general_onboarding_response(contract, effective_safety_mode)
+
+    if re.search(r"\bmove_diagram_representations\b", normalized_question, re.IGNORECASE):
+        return {
+            "answer": DIAGRAM_MOVE_GUIDANCE,
+            "next_calls": [],
+            "safety_notes": [f"Effective safety mode is {effective_safety_mode}."],
+        }
 
     if (
         _RELATION_BATCH_TOOL_RE.search(normalized_question)

@@ -107,6 +107,7 @@ WRITE_TOOLS = frozenset(
         "create_existing_link_representation",
         "create_diagram",
         "update_diagram",
+        "move_diagram_representations",
         "delete_diagram",
     ]
 )

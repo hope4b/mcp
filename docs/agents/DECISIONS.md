@@ -295,3 +295,15 @@
 - Chat messages, shared journal entries and versioned documents have distinct
   write permissions and readback routes. Accepting a document revision requires
   a task that calls for acceptance and authority to accept it.
+
+## 2026-12-31 - Move diagram representations as one batch
+
+- Decision: expose `move_diagram_representations(realm_id, diagram_id, moves)`
+  as a diagram write using the canonical Core coordinates batch endpoint.
+  Read diagram geometry and directed links from Core. Report unconfirmed
+  persistence as `outcome_unknown` and avoid automatic resends.
+- Agent guidance requires a preview and conversational confirmation for
+  both supplied positions and computed layouts. Core owns access checks and
+  atomic persistence.
+- Source: approved MCP component of package
+  `ae315df7-853a-483d-a295-e762646aa74c`.
