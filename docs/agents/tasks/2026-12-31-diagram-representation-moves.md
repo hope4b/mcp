@@ -54,3 +54,20 @@ Add atomic diagram representation moves and geometry guidance
 Next owner is the independent MCP implementation reviewer. After review,
 the controller runs the approved candidate observations and routes PREPROD
 verification under the applicable approval.
+
+## MCP-01 repair
+
+The repair starts at pinned attempt parent
+`0f209b5016598d1e3da3a2c4598be6b88ca0937e`. The original baseline,
+effective baseline and assigned main remain
+`ba58871205aa257e3618ee3f60a3631fd57f8ec5`.
+
+The decoder in `onto_mcp/api_resources.py` now returns the existing
+`outcome_unknown` response if JSON nesting exceeds the decoder's recursion
+limit after the batch POST. The handler sends no second request.
+
+The repair registers `tests/test_diagram_representation_moves.py` for
+controller execution. Local validation is limited to Git diff checks.
+The next owner is the independent MCP implementation reviewer.
+
+Commit description (EN): Report unknown diagram moves when response decoding exceeds recursion limits

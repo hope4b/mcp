@@ -4900,6 +4900,8 @@ def move_diagram_representations(
 
     try:
         body = strict_json(response.content)
+    except RecursionError:
+        return diagram_move_unknown_outcome()
     except (ValueError, TypeError):
         body = {}
     return move_result(response.status_code, body, moves)
