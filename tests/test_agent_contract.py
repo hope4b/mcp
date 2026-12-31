@@ -709,9 +709,9 @@ class AgentContractTests(unittest.TestCase):
         )
         self.assertEqual(
             contract["contract_version"],
-            "2026-10-29.relation-batch",
+            "2026-12-31.diagram-representation-moves",
         )
-        self.assertEqual(len(contract["tool_contract"]), 72)
+        self.assertEqual(len(contract["tool_contract"]), 73)
         self.assertIn(
             "Constitution, charter, or registry",
             contract["tool_contract"][
@@ -1468,9 +1468,9 @@ class AgentContractTests(unittest.TestCase):
             if "get_entity" in family["tools"]
         ]
 
-        self.assertEqual(contract["contract_version"], "2026-10-29.relation-batch")
-        self.assertEqual(len(contract["tool_contract"]), 72)
-        self.assertEqual(len(registered), 72)
+        self.assertEqual(contract["contract_version"], "2026-12-31.diagram-representation-moves")
+        self.assertEqual(len(contract["tool_contract"]), 73)
+        self.assertEqual(len(registered), 73)
         self.assertEqual(registered.count("get_entity"), 1)
         self.assertEqual(family_occurrences, ["object_discovery"])
         self.assertEqual(get_entity_contract["family"], "object_discovery")
@@ -1539,7 +1539,7 @@ class AgentContractTests(unittest.TestCase):
         count = re.search(r"contract-tool-count: ([0-9]+) -->", guide)
 
         self.assertEqual(version.group(1), contract["contract_version"])
-        self.assertEqual(int(count.group(1)), 72)
+        self.assertEqual(int(count.group(1)), 73)
         for marker in (
             "Entity provenance",
             "exactly one read-only `get_entity(..., provenance=true)` call",
